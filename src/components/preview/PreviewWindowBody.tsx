@@ -67,6 +67,7 @@ interface PreviewWindowBodyProps {
   swallowDragRelease: (event: MouseEvent<HTMLElement>) => void;
   t: ReturnType<typeof useI18n>["t"];
   toastMessage: string;
+  usedScreenContext: boolean;
 }
 
 export default function PreviewWindowBody({
@@ -106,6 +107,7 @@ export default function PreviewWindowBody({
   swallowDragRelease,
   t,
   toastMessage,
+  usedScreenContext,
 }: PreviewWindowBodyProps) {
   const copyGestureRef = useRef<{
     pointerId: number;
@@ -192,6 +194,9 @@ export default function PreviewWindowBody({
               </span>
             )}
           </p>
+          {usedScreenContext && (
+            <p className="text-[10px] leading-tight text-blue-600 dark:text-blue-300">{t("preview.usedScreenContext")}</p>
+          )}
         </div>
         <div className="flex items-center gap-1">
           {hasOutput && (

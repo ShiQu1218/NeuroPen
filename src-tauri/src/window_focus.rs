@@ -161,6 +161,18 @@ fn request_lock(request_id: &str) -> Option<FocusLock> {
         .and_then(|requests| requests.get(request_id.trim()).copied())
 }
 
+/// Returns the window that was captured for a request.
+pub fn request_hwnd(request_id: &str) -> Option<isize> {
+    request_lock(request_id).map(|lock| lock.hwnd)
+}
+
+/// Returns the locked window while `session_id` is still the active lock.
+pub fn session_hwnd(session_id: u64) -> Option<isize> {
+    Some(current_lock())
+        .filter(|lock| lock.session_id == session_id && lock.hwnd != 0)
+        .map(|lock| lock.hwnd)
+}
+
 /// Returns the focus session that was captured for a request.
 pub fn request_session_id(request_id: &str) -> Option<u64> {
     request_lock(request_id).map(|lock| lock.session_id)

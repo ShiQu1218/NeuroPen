@@ -248,6 +248,7 @@ export default function Settings() {
     sttOutputStrategy, setSttOutputStrategy,
     punctuationMode, setPunctuationMode,
     contextAwareTone, setContextAwareTone,
+    screenContextEnabled, setScreenContextEnabled,
     vocabularyTerms, setVocabularyTerms,
     llmProvider, setLlmProvider,
     llmModel, setLlmModel,
@@ -955,6 +956,7 @@ export default function Settings() {
       | "incognito"
       | "preferenceLearningEnabled"
       | "contextAwareTone"
+      | "screenContextEnabled"
       | "modeAStreamOutput"
       | "modeBStreamOutput",
     value: boolean,
@@ -1873,6 +1875,20 @@ export default function Settings() {
               onChange={(nextValue) =>
                 void handleToggleSetting("appProfile", setContextAwareTone, "contextAwareTone", nextValue)}
               ariaLabel={t("settings.appProfile.title")}
+            />
+          </div>
+        </section>
+        <section className="settings-stage-card p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-medium text-zinc-900">{t("settings.screenContext.title")}</h3>
+              <p className="text-xs text-zinc-500">{t("settings.screenContext.hint")}</p>
+            </div>
+            <SettingsToggle
+              checked={screenContextEnabled}
+              onChange={(nextValue) =>
+                void handleToggleSetting("appProfile", setScreenContextEnabled, "screenContextEnabled", nextValue)}
+              ariaLabel={t("settings.screenContext.title")}
             />
           </div>
         </section>

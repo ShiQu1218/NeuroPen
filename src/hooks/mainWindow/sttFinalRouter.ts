@@ -438,8 +438,13 @@ export async function registerSttFinalRouter({
           effectiveC.promptAppendix,
           await getPreferenceSummaryIfEnabled(store, modeCCategory.key),
         );
-        // Without a target there is nowhere to paste, so show the answer instead.
-        const effectiveOutputModeC = targetBound ? effectiveC.outputMode : "PreviewStream";
+        // Read before the preview takes focus. Any failure means "no context".
+        const screenContext = store.screenContextEnabled && targetBound
+          ? await mainWindowService.getScreenContext(modeCRequestId).catch(() => "")
+          : "";
+        // Without a target there is nowhere to paste, so show the answer instead. Window
+        // text can carry prompt injection, so such an answer is never pasted unseen.
+        const effectiveOutputModeC = targetBound && !screenContext ? effectiveC.outputMode : "PreviewStream";
         const modeCPreferredLanguage = resolveLanguageVariantPromptInstructionForText(
           result.transcript,
           effectiveC.languagePreferences,
@@ -461,6 +466,7 @@ export async function registerSttFinalRouter({
             requestId: modeCRequestId,
             preferenceCategoryKey: modeCCategory.key,
             preferenceCategoryLabel: modeCCategory.label,
+            usedScreenContext: !!screenContext,
           }, truncated);
         if (effectiveOutputModeC === "PreviewStream") {
           await showModeCInPreview();
@@ -471,6 +477,7 @@ export async function registerSttFinalRouter({
           await mainWindowService.callLlm({
             selectedText: "",
             instruction: result.transcript,
+            screenContext: screenContext || undefined,
             outputMode: effectiveOutputModeC,
             provider: store.llmProvider,
             model: store.llmModel,

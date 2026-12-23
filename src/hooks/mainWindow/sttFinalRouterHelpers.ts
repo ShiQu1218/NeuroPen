@@ -119,6 +119,7 @@ export const openPreviewTextSession = async (
     preferenceCategoryKey?: string;
     preferenceCategoryLabel?: string;
     quickActionCommandId?: string;
+    usedScreenContext?: boolean;
   },
   truncated = false,
 ) => {
@@ -135,6 +136,7 @@ export const openPreviewTextSession = async (
     preferenceCategoryKey: requestContext?.preferenceCategoryKey,
     preferenceCategoryLabel: requestContext?.preferenceCategoryLabel,
     quickActionCommandId: requestContext?.quickActionCommandId,
+    usedScreenContext: requestContext?.usedScreenContext,
   });
   await showPreviewWindow({ focusable: true, focus: true });
   if (typeof staticOutput === "string") {

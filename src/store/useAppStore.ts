@@ -161,6 +161,7 @@ interface AppState {
   sttOutputStrategy: SttOutputStrategy;
   punctuationMode: PunctuationMode;
   contextAwareTone: boolean;
+  screenContextEnabled: boolean;
   preferredLanguage: PreferredLanguage;
   customLanguageVariants: CustomLanguageVariant[];
   microphoneSource: string;
@@ -226,6 +227,7 @@ interface AppState {
   setSttOutputStrategy: (strategy: SttOutputStrategy) => void;
   setPunctuationMode: (mode: PunctuationMode) => void;
   setContextAwareTone: (enabled: boolean) => void;
+  setScreenContextEnabled: (enabled: boolean) => void;
   setPreferredLanguage: (language: PreferredLanguage) => void;
   setCustomLanguageVariants: (variants: CustomLanguageVariant[]) => void;
   setMicrophoneSource: (source: string) => void;
@@ -296,6 +298,7 @@ const PERSISTED_APP_STATE_KEYS = [
   "sttOutputStrategy",
   "punctuationMode",
   "contextAwareTone",
+  "screenContextEnabled",
   "preferredLanguage",
   "customLanguageVariants",
   "microphoneSource",
@@ -565,6 +568,7 @@ export const useAppStore = create<AppState>()(
         recordingMode: "hold",
         punctuationMode: "balanced",
         contextAwareTone: true,
+        screenContextEnabled: false,
         preferredLanguage: getDefaultLanguageVariantPreferences(),
         customLanguageVariants: [],
         microphoneSource: "",
@@ -708,6 +712,7 @@ export const useAppStore = create<AppState>()(
         setRecordingMode: (mode) => setPreferences(["recordingMode"], { recordingMode: mode }),
         setPunctuationMode: (mode) => setPreferences(["punctuationMode"], { punctuationMode: mode }),
         setContextAwareTone: (enabled) => setPreferences(["contextAwareTone"], { contextAwareTone: enabled }),
+        setScreenContextEnabled: (enabled) => setPreferences(["screenContextEnabled"], { screenContextEnabled: enabled }),
         setPreferredLanguage: (preferredLanguage) =>
           setPreferences(["preferredLanguage"], (state) => ({
             preferredLanguage: normalizePreferredLanguageSelection(

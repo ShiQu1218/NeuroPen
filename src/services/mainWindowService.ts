@@ -51,6 +51,8 @@ export interface LlmCallPayload {
   promptOverride: string;
   streamOutput: boolean;
   requestId?: string;
+  /** Visible text of the target window, sent with this one request only. */
+  screenContext?: string;
 }
 
 export interface LlmTextCallPayload {
@@ -180,6 +182,10 @@ export const mainWindowService = {
   callLlmWithImages: (payload: LlmImagesCallPayload) =>
     invoke<void>("call_llm_with_images", payload),
   callLlmText: (payload: LlmTextCallPayload) => invoke<string>("call_llm_text", payload),
+  primeScreenContext: (sessionId: number) =>
+    invoke<void>("prime_screen_context", { sessionId }),
+  getScreenContext: (requestId: string) =>
+    invoke<string>("get_screen_context", { requestId }),
   bindFocusSession: (requestId: string, sessionId?: number, sourceRequestId?: string) =>
     invoke<void>("bind_focus_session", { requestId, sessionId, sourceRequestId }),
   hasFocusSession: (requestId: string) =>

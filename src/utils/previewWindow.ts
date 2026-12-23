@@ -20,6 +20,7 @@ export type PreviewSessionPayload =
     preferenceCategoryLabel?: string;
     quickActionCommandId?: string;
     attachments?: PreviewAttachment[];
+    usedScreenContext?: boolean;
   }
   | {
     sessionType: "screenshot";

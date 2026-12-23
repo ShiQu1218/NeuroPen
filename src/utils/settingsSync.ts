@@ -19,6 +19,7 @@ const SYNCED_SETTINGS = [
   "sttOutputStrategy",
   "punctuationMode",
   "contextAwareTone",
+  "screenContextEnabled",
   "vocabularyTerms",
   "replacementRules",
   "llmProvider",

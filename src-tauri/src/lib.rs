@@ -9,6 +9,7 @@ mod llm;
 mod mode_router;
 mod model_download;
 mod preference_learning;
+mod screen_context;
 mod screenshot;
 mod selection;
 mod stt;
@@ -594,6 +595,8 @@ pub fn run() {
             restore_clipboard,
             bind_focus_session,
             has_focus_session,
+            screen_context::get_screen_context,
+            screen_context::prime_screen_context,
             load_attachments_from_paths,
             pick_attachments,
             start_recording,

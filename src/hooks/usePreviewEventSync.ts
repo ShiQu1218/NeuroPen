@@ -21,6 +21,7 @@ export interface PreviewSession {
   preferenceCategoryLabel: string;
   quickActionCommandId?: string;
   feedbackRating: "up" | "down" | null;
+  usedScreenContext?: boolean;
 }
 
 interface UsePreviewEventSyncOptions {
@@ -107,6 +108,7 @@ export function usePreviewEventSync({
         preferenceCategoryLabel?: string;
         quickActionCommandId?: string;
         attachments?: PreviewAttachment[];
+        usedScreenContext?: boolean;
       }>("neuropen://preview-session", (event) => {
         const currentState = useAppStore.getState();
         const previousRequestId = currentState.currentRequestId.trim();
@@ -173,6 +175,7 @@ export function usePreviewEventSync({
           sourceMode: event.payload.sourceMode ?? "C",
           instruction: event.payload.instruction ?? "",
           attachments: event.payload.attachments ?? [],
+          usedScreenContext: event.payload.usedScreenContext,
           promptAppendix: event.payload.promptAppendix ?? "",
           preferredLanguage: event.payload.preferredLanguage ?? "",
           requestId: event.payload.requestId ?? "",

@@ -259,6 +259,12 @@ export function useMainWindowController() {
         recordingTarget = { ...target, incognito: store.incognito };
         failedRecording = undefined;
         store.setIsRecording(true);
+        // Chromium exposes a page only after being asked; ask while the user speaks.
+        if (store.screenContextEnabled && !store.incognito && !target.selectedText && focusSessionId) {
+          void mainWindowService.primeScreenContext(focusSessionId).catch((err) => {
+            console.warn("[App] prime_screen_context failed:", err);
+          });
+        }
         // Do not time-limit this latch: starting some audio devices can take longer
         // than the old 800 ms grace period. Once released, capture must stop even
         // when startup finishes much later.

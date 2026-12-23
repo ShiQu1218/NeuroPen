@@ -23,6 +23,7 @@ pub async fn call_llm(
     prompt_mode: Option<String>,
     prompt_override: Option<String>,
     request_id: Option<String>,
+    screen_context: Option<String>,
 ) -> Result<(), String> {
     let api_key = stt::get_api_key(&provider)?;
     llm::call_llm(
@@ -37,6 +38,7 @@ pub async fn call_llm(
         prompt_mode,
         prompt_override,
         request_id,
+        screen_context,
         app,
     )
     .await

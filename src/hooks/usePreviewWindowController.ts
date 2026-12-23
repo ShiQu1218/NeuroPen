@@ -334,6 +334,7 @@ export function usePreviewWindowController() {
         return {
           ...next,
           instruction: input,
+          usedScreenContext: false,
           promptAppendix: next.promptAppendix,
           preferredLanguage: next.preferredLanguage,
           requestId,
@@ -959,6 +960,7 @@ export function usePreviewWindowController() {
     setRefinementInput,
     suppressKeyboardCopy,
     sttDurationMs,
+    usedScreenContext: !!previewSession?.usedScreenContext,
     swallowDragRelease,
     t,
     toastMessage,

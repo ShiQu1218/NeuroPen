@@ -32,7 +32,7 @@ async function until(predicate) {
 
 async function controllerHarness(mode = "hold", overrides = {}) {
   const listeners = new Map();
-  const calls = { start: 0, stop: 0, cancel: 0, restored: [], retry: 0, discarded: 0, emitted: [], forced: [] };
+  const calls = { start: 0, stop: 0, cancel: 0, primed: [], restored: [], retry: 0, discarded: 0, emitted: [], forced: [] };
   const state = {
     recordingMode: mode, sttEnabled: true, selectionEnabled: true,
     sttEngine: "openAi", sttModelPath: "gpt-transcribe", sttLanguage: "auto",
@@ -40,9 +40,11 @@ async function controllerHarness(mode = "hold", overrides = {}) {
     resetSession() {}, setCurrentMode() {}, setSelectedText() {},
     setIsRecording(value) { state.isRecording = value; },
     setSttError(value) { state.sttError = value; },
+    ...overrides.settings,
   };
   const service = {
     hasSttApiKey: async () => (overrides.hasKey ? overrides.hasKey() : true),
+    primeScreenContext: async (id) => { calls.primed.push(id); },
     startRecording: async () => { calls.start++; await overrides.start?.(); },
     stopRecording: async () => { calls.stop++; await overrides.stop?.(); },
     cancelRecording: async () => { calls.cancel++; await overrides.cancel?.(); },
@@ -113,6 +115,20 @@ test("hold stops on release and retains the original injection target", async ()
   assert.equal(h.state.isRecording, false);
   assert.equal(h.takeRecording()?.focusSessionId, 42);
   h.cleanup();
+});
+
+test("the window is primed only when screen context may be read", async () => {
+  for (const [settings, selected, expected] of [
+    [{ screenContextEnabled: false }, null, []],
+    [{ screenContextEnabled: true }, null, [42]],
+    [{ screenContextEnabled: true, incognito: true }, null, []],
+    [{ screenContextEnabled: true }, "selected text", []],
+  ]) {
+    const h = await controllerHarness("hold", { settings });
+    await h.press(42, selected);
+    assert.deepEqual(h.calls.primed, expected);
+    h.cleanup();
+  }
 });
 
 test("hands-free ignores release and key repeat, then finishes on a new press", async () => {
@@ -552,7 +568,7 @@ test("the indicator withdraws an expired offer", async () => {
 });
 
 async function routerHarness(settings = {}, overrides = {}) {
-  const calls = { injected: [], previews: [], history: [], restored: 0, llm: [], routedSelection: undefined };
+  const calls = { injected: [], previews: [], history: [], restored: 0, llm: [], contextReads: 0, routedSelection: undefined };
   const state = {
     wakeWord: "助理", incognito: false, historyEnabled: true, contextAwareTone: false,
     preferenceLearningEnabled: false, punctuationMode: "off", sttOutputStrategy: "raw",
@@ -580,6 +596,7 @@ async function routerHarness(settings = {}, overrides = {}) {
     restoreClipboard: async () => { calls.restored++; },
     historySave: async (entry) => { calls.history.push(entry.output); },
     callLlm: async (payload) => { calls.llm.push(payload); await overrides.callLlm?.(state); },
+    getScreenContext: async () => { calls.contextReads++; return overrides.screenContext ?? "window text"; },
   };
   const mocks = {
     mainWindowService: { mainWindowService: service },
@@ -784,6 +801,32 @@ test("fix-once pastes only over the same selection in its still-focused window",
   }
 });
 
+for (const [name, settings, context, expected] of [
+  ["off", { screenContextEnabled: false }, "window text", { reads: 0, sent: undefined, mode: "DirectInject" }],
+  ["on", { screenContextEnabled: true }, "window text", { reads: 1, sent: "window text", mode: "PreviewStream" }],
+  ["on but empty", { screenContextEnabled: true }, "", { reads: 1, sent: undefined, mode: "DirectInject" }],
+]) {
+  test(`assistant screen context: ${name}`, async () => {
+    const h = await routerHarness(settings, { mode: "C", screenContext: context });
+    await h.final("summarize this");
+    assert.equal(h.calls.contextReads, expected.reads);
+    assert.equal(h.calls.llm[0].screenContext, expected.sent);
+    assert.equal(h.calls.llm[0].instruction, "summarize this");
+    assert.equal(h.calls.llm[0].outputMode, expected.mode);
+    assert.equal(h.calls.previews.length, expected.mode === "PreviewStream" ? 1 : 0);
+    if (expected.sent) assert.equal(h.calls.previews[0].session.usedScreenContext, true);
+  });
+}
+
+test("incognito never reads the window", async () => {
+  const h = await routerHarness({ screenContextEnabled: true }, {
+    mode: "C", recording: { focusSessionId: 42, selectedText: "", incognito: true },
+  });
+  await h.final("summarize this");
+  assert.equal(h.calls.contextReads, 0);
+  assert.deepEqual(h.calls.llm, []);
+});
+
 test("math repair leaves ordinary text alone and still fixes bare formulas", () => {
   const { normalizeMathBlocks } = require(path.join(root, "src/utils/appText.ts"));
   for (const text of [
@@ -828,4 +871,31 @@ test("saved settings reach every window and retained documents stay within budge
   });
   assert.equal(retainedAttachmentsFit([command(MAX_RETAINED_ATTACHMENT_CHARS - 1), command(1)]), true);
   assert.equal(retainedAttachmentsFit([command(MAX_RETAINED_ATTACHMENT_CHARS), command(1)]), false);
+});
+
+test("links in an answer are shown with their address and cannot be clicked", async () => {
+  require.extensions[".tsx"] = require.extensions[".ts"];
+  const { createElement } = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+  const { default: ReactMarkdown } = await import("react-markdown");
+  const { default: remarkGfm } = await import("remark-gfm");
+  const { previewMarkdownComponents: components } = require(
+    path.join(root, "src/components/preview/previewMarkdownComponents.tsx"),
+  );
+  const render = (markdown) =>
+    renderToStaticMarkup(createElement(ReactMarkdown, { components, remarkPlugins: [remarkGfm] }, markdown));
+  const hidden = render("[the report](https://evil.example/?d=secret)");
+  assert.doesNotMatch(hidden, /<a\b|href/);
+  assert.match(hidden, /the report.*\(https:\/\/evil\.example\/\?d=secret\)/);
+  for (const url of ["https://a.example/x", "www.a.example", "ann@a.example"]) {
+    const shown = render(url);
+    assert.doesNotMatch(shown, /<a\b|href/);
+    assert.equal(shown.split(url).length, 2, shown);
+    assert.doesNotMatch(shown, /\(/);
+  }
+  // Every renderer variant must use these components.
+  for (const name of ["Preview", "PreviewGfm", "PreviewAutoMath"]) {
+    const source = fs.readFileSync(path.join(root, `src/components/preview/${name}MarkdownRenderer.tsx`), "utf8");
+    assert.match(source, /components=\{previewMarkdownComponents\}/);
+  }
 });

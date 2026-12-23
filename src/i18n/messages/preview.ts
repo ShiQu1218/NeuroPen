@@ -1,6 +1,7 @@
 export const previewMessages = {
   "zh-TW": {
     "preview.title": "NeuroPen Preview",
+    "preview.usedScreenContext": "已使用視窗文字",
     "preview.subtitle": "可拖曳、複製或直接取代原文",
     "preview.loading": "處理中…",
     "preview.empty": "輸出將在此顯示…",
@@ -39,6 +40,7 @@ export const previewMessages = {
   },
   "en-US": {
     "preview.title": "NeuroPen Preview",
+    "preview.usedScreenContext": "Used window text",
     "preview.subtitle": "Drag, copy, or replace original text",
     "preview.loading": "Processing…",
     "preview.empty": "Output will appear here…",
@@ -77,6 +79,7 @@ export const previewMessages = {
   },
   "ja-JP": {
     "preview.title": "NeuroPen プレビュー",
+    "preview.usedScreenContext": "ウィンドウのテキストを使用しました",
     "preview.subtitle": "ドラッグ・コピー・置換ができます",
     "preview.loading": "処理中…",
     "preview.empty": "出力がここに表示されます…",
@@ -115,6 +118,7 @@ export const previewMessages = {
   },
   "zh-CN": {
     "preview.title": "NeuroPen 预览",
+    "preview.usedScreenContext": "已使用窗口文字",
     "preview.subtitle": "可拖动、复制或直接替换原文",
     "preview.loading": "处理中…",
     "preview.empty": "输出将在此显示…",
@@ -153,6 +157,7 @@ export const previewMessages = {
   },
   "es-ES": {
     "preview.title": "NeuroPen Vista previa",
+    "preview.usedScreenContext": "Se usó el texto de la ventana",
     "preview.subtitle": "Arrastra, copia o reemplaza el texto original",
     "preview.loading": "Procesando…",
     "preview.empty": "El resultado aparecerá aquí…",
@@ -191,6 +196,7 @@ export const previewMessages = {
   },
   "ko-KR": {
     "preview.title": "NeuroPen 미리보기",
+    "preview.usedScreenContext": "창의 텍스트를 사용함",
     "preview.subtitle": "드래그, 복사 또는 원본 텍스트 교체",
     "preview.loading": "처리 중…",
     "preview.empty": "결과가 여기에 표시됩니다…",
@@ -229,6 +235,7 @@ export const previewMessages = {
   },
   "de-DE": {
     "preview.title": "NeuroPen Vorschau",
+    "preview.usedScreenContext": "Fenstertext verwendet",
     "preview.subtitle": "Ziehen, kopieren oder Originaltext ersetzen",
     "preview.loading": "Verarbeitung…",
     "preview.empty": "Ausgabe erscheint hier…",
@@ -267,6 +274,7 @@ export const previewMessages = {
   },
   "fr-FR": {
     "preview.title": "NeuroPen Aperçu",
+    "preview.usedScreenContext": "Texte de la fenêtre utilisé",
     "preview.subtitle": "Faites glisser, copiez ou remplacez le texte original",
     "preview.loading": "Traitement…",
     "preview.empty": "La sortie apparaîtra ici…",
@@ -305,6 +313,7 @@ export const previewMessages = {
   },
   "ar-SA": {
     "preview.title": "معاينة NeuroPen",
+    "preview.usedScreenContext": "تم استخدام نص النافذة",
     "preview.subtitle": "اسحب أو انسخ أو استبدل النص الأصلي",
     "preview.loading": "جارٍ المعالجة…",
     "preview.empty": "ستظهر النتيجة هنا…",
@@ -343,6 +352,7 @@ export const previewMessages = {
   },
   "ru-RU": {
     "preview.title": "NeuroPen Просмотр",
+    "preview.usedScreenContext": "Использован текст окна",
     "preview.subtitle": "Перетащите, скопируйте или замените исходный текст",
     "preview.loading": "Обработка…",
     "preview.empty": "Результат появится здесь…",
