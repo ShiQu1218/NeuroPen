@@ -2272,6 +2272,7 @@ export default function Settings() {
             )}
             {languageVariantOverlay && (
               <SettingsLanguageVariantOverlay
+                key={languageVariantOverlay.profileId ?? "global"}
                 scope={languageVariantOverlay.scope}
                 profileId={languageVariantOverlay.profileId}
                 preferences={

@@ -3,7 +3,6 @@ import type { TranslationKey } from "../../i18n";
 import type { CustomLanguageVariant, PreferredLanguage } from "../../store/useAppStore";
 import {
   createCustomLanguageVariantId,
-  getDefaultLanguageVariantPreferences,
   getLanguageVariantGroups,
   getLanguageVariantOptionLabel,
   getLanguageVariantSelectionForLanguage,
@@ -44,27 +43,18 @@ export default function SettingsLanguageVariantOverlay({
   onClose,
   t,
 }: SettingsLanguageVariantOverlayProps) {
-  const [draftPreferences, setDraftPreferences] = useState<PreferredLanguage>(
-    getDefaultLanguageVariantPreferences(),
+  const [draftCustomVariants, setDraftCustomVariants] = useState<CustomLanguageVariant[]>(() =>
+    normalizeCustomLanguageVariants(customVariants)
   );
-  const [draftCustomVariants, setDraftCustomVariants] = useState<CustomLanguageVariant[]>([]);
-  const [useGlobalSettings, setUseGlobalSettings] = useState(false);
+  const [draftPreferences, setDraftPreferences] = useState<PreferredLanguage>(() =>
+    normalizePreferredLanguageSelection(preferences, normalizeCustomLanguageVariants(customVariants))
+  );
+  const [useGlobalSettings, setUseGlobalSettings] = useState(() => scope === "profile" && useGlobalByDefault);
   const [showCustomForm, setShowCustomForm] = useState(false);
   const [customLanguage, setCustomLanguage] = useState("");
   const [customVariantLabel, setCustomVariantLabel] = useState("");
   const [customPromptInstruction, setCustomPromptInstruction] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
-
-  useEffect(() => {
-    const normalizedCustomVariants = normalizeCustomLanguageVariants(customVariants);
-    setDraftCustomVariants(normalizedCustomVariants);
-    setDraftPreferences(
-      normalizePreferredLanguageSelection(preferences, normalizedCustomVariants),
-    );
-    setUseGlobalSettings(scope === "profile" && useGlobalByDefault);
-    setShowCustomForm(false);
-    setErrorMessage("");
-  }, [customVariants, preferences, scope, useGlobalByDefault]);
 
   useEffect(() => {
     const handleEscape = (event: KeyboardEvent) => {
