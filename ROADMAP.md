@@ -8,11 +8,11 @@ This roadmap is directional, not a guarantee. It lists the areas that change how
 
 ### 1. Understand the user's words
 
-Names, jargon, and mixed-language terms should be right the first time. Vocabulary now reaches the speech engine itself. Next: suggest new vocabulary terms from corrections the user makes after a paste.
+Names, jargon, and mixed-language terms should be right the first time. Vocabulary now reaches the speech engine itself, and a word corrected once is remembered. Next: keep Traditional Chinese output in Traditional script without an LLM, because Qwen3-ASR writes Simplified.
 
 ### 2. Feel instant
 
-The wait after the user stops speaking should be short enough not to notice. The speech engine now warms up while the user talks. Next: measure key-release-to-text time on real recordings, then evaluate live transcription for long dictation.
+The wait after the user stops speaking should be short enough not to notice. Local engines now transcribe long dictation while the user talks. Next: measure key-release-to-text time on real recordings, then show the text while speaking.
 
 ### 3. Never lose speech
 

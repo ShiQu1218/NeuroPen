@@ -14,6 +14,10 @@ This project uses a simple changelog format inspired by Keep a Changelog.
 - A failed transcription can be retried from the recording indicator without speaking again. The audio stays in memory only, for at most 10 minutes, and audio recorded for a local engine is never uploaded by a retry
 - The recording indicator shows the live microphone level and warns after 3 seconds without sound
 - A setup guide opens on first launch when no speech engine is ready, with a field to try the first dictation
+- Replacement rules ("when I say X, write Y") fix a recurring misrecognition or expand a spoken shortcut into multi-line text. They work on the device, without an LLM and in incognito mode
+- "Always write as" in Quick Action corrects a selected word in any app and remembers the correction for later dictation
+- Audio and video files can be transcribed in Settings → Voice Workflow, with progress, cancel, copy, and TXT or SRT export. With the cloud engine selected, the audio is uploaded to OpenAI in segments
+- Optional: assistant requests can include the visible text of the active window, so "reply to this email" works without selecting anything. Off by default and never used in incognito mode; such answers always open in the preview
 
 ### Changed
 
@@ -21,6 +25,8 @@ This project uses a simple changelog format inspired by Keep a Changelog.
 - Default LLM models are now `gpt-6-luna` for OpenAI and `deepseek-flash` for DeepSeek, both with thinking disabled. Saved `gpt-4o-mini`, `gpt-4.1-mini`, and `deepseek-chat` selections are upgraded automatically
 - Default LLM models are also updated to `claude-haiku-5-5` for Claude, `gemini-3.5-flash-lite` for Gemini, `~openai/gpt-luna-latest` for OpenRouter, `qwen3.7-plus` for Qwen, `doubao-seed-2-0-lite-260428` for Doubao, and `qwen3.5:4b` for Ollama, with thinking off or minimal so dictated text is pasted sooner. Saved `doubao-seed-1-6-250615` (retired) and `qwen-plus` (retiring on 2027-03-01) selections are upgraded automatically; other saved selections are kept
 - The speech engine is prepared while the user is still speaking, so the first transcript no longer waits for a model load or a new connection
+- SenseVoice, Moonshine, and Qwen3-ASR transcribe long dictation while the user is still speaking, so only the last segment remains after the hotkey is released. If a recording is cancelled, the text produced so far is discarded
+- Links in the preview are shown as text with their full URL and can no longer be clicked, so a manipulated answer cannot send window text to a website
 - Removed the retiring GPT-4o Mini Transcribe option; saved selections move to GPT Transcribe
 
 ## [0.3.6] - 2026-11-01

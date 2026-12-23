@@ -83,6 +83,9 @@ Most AI tools start by asking you to open a tab, paste text, and manage context 
 | **Preview-first or direct injection** | Review output in `PreviewStream` or send it straight back into the focused target app |
 | **Focus-safe injection + undo** | Verifies focus before paste and supports one-step rollback with `Alt + Z` |
 | **Screenshot-to-LLM** | `Alt + S` captures a region and opens a multimodal prompt flow in the preview window |
+| **Fix once, remembered** | Correct a selected word with "Always write as", or define spoken shortcuts that expand into longer text |
+| **Audio and video files** | Turn a recording, lecture, or voice message into text or SRT subtitles from Settings → Voice Workflow |
+| **Active window context** | Optional, off by default: ask the assistant about the visible text of the current window without selecting it |
 | **Cloud and local models** | Supports OpenAI GPT Transcribe models plus local Whisper, SenseVoice, Moonshine, Qwen3-ASR, Ollama, llama.cpp, and LM Studio |
 | **Model management** | Install, switch, cancel, and delete supported local STT and Kokoro / Piper TTS models inside the app |
 | **App Profiles** | Apply per-app tone, prompt appendix, language variant, output mode, and direct-paste defaults |
