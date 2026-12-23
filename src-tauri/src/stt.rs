@@ -2,7 +2,8 @@
 //!
 //! Phase 2 implementation:
 //! - Open microphone via `cpal` (audio_capture module)
-//! - On stop, transcribe the buffered audio once
+//! - On stop, transcribe the buffered audio once; the sherpa engines transcribe completed
+//!   segments during the recording and only the tail after it
 //! - Emit Tauri events:
 //!     `stt://start`         — recording began
 //!     `stt://final`         — final transcript ready
@@ -38,7 +39,7 @@ pub enum SttEngine {
 }
 
 /// The speech settings shared by recording, warm-up and retry.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct SttConfig {
     pub engine: SttEngine,
     pub model_path: String,
@@ -73,7 +74,13 @@ pub fn get_capabilities() -> SttCapabilities {
 pub use models::LocalSttModel;
 
 /// Global recording handle — only one recording at a time.
-static CAPTURE: Mutex<Option<CaptureHandle>> = Mutex::new(None);
+static CAPTURE: Mutex<Option<Recording>> = Mutex::new(None);
+
+struct Recording {
+    handle: CaptureHandle,
+    /// Background transcription and the settings it runs with. Dropping it cancels it.
+    live: Option<(SttConfig, sherpa::LiveTranscription)>,
+}
 
 /// A transcription owns the capture lifecycle until its final event has been emitted,
 /// so a new recording cannot start while the previous one is still finalizing.
@@ -315,10 +322,18 @@ pub fn start_recording(app: tauri::AppHandle, config: Option<SttConfig>) -> Resu
         if is_transcribing() {
             return Err("Previous transcription is still processing".into());
         }
-        begin_capture(&mut guard, &FAILED_AUDIO, audio_capture::start)?;
+        begin_capture(&mut guard, &FAILED_AUDIO, || {
+            let handle = audio_capture::start()?;
+            let live = config.as_ref().and_then(|config| {
+                let engine = sherpa_engine(&config.engine)?;
+                let worker = sherpa::start_live(engine, config.clone(), handle.sample_buffer());
+                Some((config.clone(), worker))
+            });
+            Ok(Recording { handle, live })
+        })?;
         guard
             .as_ref()
-            .map(CaptureHandle::level_reader)
+            .map(|recording| recording.handle.level_reader())
             .ok_or("Recording not started")?
     };
 
@@ -342,8 +357,8 @@ pub fn start_recording(app: tauri::AppHandle, config: Option<SttConfig>) -> Resu
 /// Discard a buffered recording without transcribing or sending its audio.
 pub fn cancel_recording(app: tauri::AppHandle) -> Result<(), String> {
     let mut guard = CAPTURE.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    if let Some(handle) = guard.take() {
-        handle.stop();
+    if let Some(recording) = guard.take() {
+        recording.handle.stop();
         let _ = app.emit("stt://stop", ());
     }
     Ok(())
@@ -354,14 +369,14 @@ pub fn cancel_recording(app: tauri::AppHandle) -> Result<(), String> {
 pub fn stop_recording(app: tauri::AppHandle, config: SttConfig) -> Result<(), String> {
     // Always take and stop the capture handle first, so recording is guaranteed to stop
     // even if the API key is missing or other errors occur.
-    let (handle, claimed) = {
+    let (recording, claimed) = {
         let mut guard = CAPTURE.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-        let handle = guard.take().ok_or("Not recording")?;
+        let recording = guard.take().ok_or("Not recording")?;
         // Claim before releasing CAPTURE so a new recording cannot begin
         // between taking this handle and owning its final transcript.
-        (handle, claim_transcription(&TRANSCRIPTION_ACTIVE))
+        (recording, claim_transcription(&TRANSCRIPTION_ACTIVE))
     };
-    let samples = handle.stop();
+    let samples = recording.handle.stop();
     if !claimed {
         return Err("Previous transcription is still processing".into());
     }
@@ -391,7 +406,11 @@ pub fn stop_recording(app: tauri::AppHandle, config: SttConfig) -> Result<(), St
 
     let audio = Arc::new(samples);
     retain_audio(&FAILED_AUDIO, audio.clone(), &config.engine);
-    spawn_transcription(app, config, audio, transcription_guard);
+    let live = recording
+        .live
+        .filter(|(used, _)| *used == config)
+        .map(|(_, worker)| worker);
+    spawn_transcription(app, config, audio, live, transcription_guard);
     Ok(())
 }
 
@@ -408,7 +427,7 @@ pub fn retry_transcription(app: tauri::AppHandle, config: SttConfig) -> Result<(
         )?
     };
     match claimed {
-        Some(audio) => spawn_transcription(app, config, audio, TranscriptionGuard),
+        Some(audio) => spawn_transcription(app, config, audio, None, TranscriptionGuard),
         None => emit_error(&app, LOCAL_AUDIO_REFUSED_MESSAGE.into(), false),
     }
     Ok(())
@@ -428,6 +447,7 @@ fn spawn_transcription(
     app: tauri::AppHandle,
     config: SttConfig,
     audio: Audio,
+    live: Option<sherpa::LiveTranscription>,
     transcription_guard: TranscriptionGuard,
 ) {
     let duration_secs = audio.len() as f32 / TARGET_SAMPLE_RATE as f32;
@@ -435,7 +455,7 @@ fn spawn_transcription(
     tauri::async_runtime::spawn(async move {
         let _transcription_guard = transcription_guard;
         let stt_start = std::time::Instant::now();
-        let result = transcribe_by_engine(&config, audio).await;
+        let result = transcribe_by_engine(&config, audio, live).await;
         let stt_duration_ms = stt_start.elapsed().as_millis() as u64;
         let expiry = settle_retained_audio(&FAILED_AUDIO, result.is_ok());
         match result {
@@ -474,7 +494,7 @@ fn spawn_transcription(
 /// the transcription that follows reports them.
 fn warm_up(config: SttConfig) {
     tauri::async_runtime::spawn(async move {
-        let engine = match config.engine {
+        match config.engine {
             SttEngine::OpenAi => {
                 // No credentials and no audio: this only leaves a pooled connection behind.
                 let _ = HTTP_CLIENT
@@ -482,28 +502,36 @@ fn warm_up(config: SttConfig) {
                     .timeout(Duration::from_secs(10))
                     .send()
                     .await;
-                return;
             }
             SttEngine::LocalWhisper => {
                 let _ = tokio::task::spawn_blocking(move || {
                     whisper_context(&validate_whisper_model_path(&config.model_path)?).map(drop)
                 })
                 .await;
-                return;
             }
-            SttEngine::SenseVoice => sherpa::SherpaEngine::SenseVoice,
-            SttEngine::Moonshine => sherpa::SherpaEngine::Moonshine,
-            SttEngine::Qwen3Asr => sherpa::SherpaEngine::Qwen3Asr,
-        };
-        sherpa::warm_up(engine, config).await;
+            _ => {
+                if let Some(engine) = sherpa_engine(&config.engine) {
+                    sherpa::warm_up(engine, config).await;
+                }
+            }
+        }
     });
+}
+
+fn sherpa_engine(engine: &SttEngine) -> Option<sherpa::SherpaEngine> {
+    match engine {
+        SttEngine::SenseVoice => Some(sherpa::SherpaEngine::SenseVoice),
+        SttEngine::Moonshine => Some(sherpa::SherpaEngine::Moonshine),
+        SttEngine::Qwen3Asr => Some(sherpa::SherpaEngine::Qwen3Asr),
+        SttEngine::OpenAi | SttEngine::LocalWhisper => None,
+    }
 }
 
 /// Returns true if currently recording.
 pub fn is_recording() -> bool {
     CAPTURE
         .lock()
-        .map(|g| g.as_ref().map_or(false, |h| h.is_recording()))
+        .map(|g| g.as_ref().map_or(false, |r| r.handle.is_recording()))
         .unwrap_or(false)
 }
 
@@ -532,15 +560,18 @@ fn validate_model_path(model_path: &str) -> Result<PathBuf, String> {
 }
 
 /// Central routing for all STT engines.
-async fn transcribe_by_engine(config: &SttConfig, audio: Audio) -> Result<String, String> {
-    let engine = match config.engine {
-        SttEngine::OpenAi => return transcribe_openai(config, &audio).await,
-        SttEngine::LocalWhisper => return transcribe_local(config, audio).await,
-        SttEngine::SenseVoice => sherpa::SherpaEngine::SenseVoice,
-        SttEngine::Moonshine => sherpa::SherpaEngine::Moonshine,
-        SttEngine::Qwen3Asr => sherpa::SherpaEngine::Qwen3Asr,
-    };
-    sherpa::transcribe(engine, config, audio).await
+async fn transcribe_by_engine(
+    config: &SttConfig,
+    audio: Audio,
+    live: Option<sherpa::LiveTranscription>,
+) -> Result<String, String> {
+    if let Some(engine) = sherpa_engine(&config.engine) {
+        return sherpa::transcribe(engine, config, audio, live).await;
+    }
+    match config.engine {
+        SttEngine::OpenAi => transcribe_openai(config, &audio).await,
+        _ => transcribe_local(config, audio).await,
+    }
 }
 
 /// Vocabulary terms every engine can accept: angle brackets and control characters (line

@@ -75,6 +75,12 @@ impl CaptureHandle {
         }
     }
 
+    /// The growing sample buffer, for consumers that read it during the recording. Lock it only
+    /// briefly: the audio callback appends to it.
+    pub fn sample_buffer(&self) -> Arc<Mutex<Vec<f32>>> {
+        self.samples.clone()
+    }
+
     /// Stop recording, release the audio stream, and return the captured samples.
     pub fn stop(self) -> Vec<f32> {
         self.recording.store(false, Ordering::SeqCst);
