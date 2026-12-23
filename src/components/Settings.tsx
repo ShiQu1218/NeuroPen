@@ -25,7 +25,6 @@ import {
 } from "../store/appStoreDefaults";
 import {
   resolveLlmProviderModelState,
-  type LlmSettingsSavedPayload,
 } from "../utils/llmProviderModels";
 import SettingsHistorySection from "./settings/SettingsHistorySection";
 import SettingsQuickActionSection from "./settings/SettingsQuickActionSection";
@@ -56,7 +55,11 @@ import {
   normalizePreferredLanguageSelection,
 } from "../utils/languageVariants";
 import { formatAppWorkflowLabels } from "../utils/workflowLabels";
-import { DEFAULT_RETAINED_DOCUMENT_INSTRUCTION } from "../utils/previewAttachments";
+import {
+  DEFAULT_RETAINED_DOCUMENT_INSTRUCTION,
+  retainedAttachmentsFit,
+} from "../utils/previewAttachments";
+import type { SettingsSavedPayload } from "../utils/settingsSync";
 import {
   DEFAULT_MODE_A_PROMPT,
   DEFAULT_MODE_B_PROMPT,
@@ -120,9 +123,6 @@ interface TtsTextDrafts {
 
 const EMPTY_PANEL_MESSAGE: PanelMessage = { tone: "", message: "" };
 const EMPTY_BUSY_MESSAGE = { type: "" as const, message: "" };
-type SettingsSavedPayload = LlmSettingsSavedPayload & {
-  quickActionCommands?: QuickActionCommand[];
-};
 const DEFAULT_MODE_PROMPTS = {
   modeAPrompt: DEFAULT_MODE_A_PROMPT,
   modeBPrompt: DEFAULT_MODE_B_PROMPT,
@@ -278,6 +278,7 @@ export default function Settings() {
     modeBStreamOutput, setModeBStreamOutput,
     translationTarget, setTranslationTarget,
     historyEnabled, setHistoryEnabled,
+    incognito, setIncognito,
     preferenceLearningEnabled, setPreferenceLearningEnabled,
     appProfiles, setAppProfiles,
   } = useAppStore();
@@ -354,7 +355,7 @@ export default function Settings() {
     }, ttlMs);
   }, []);
 
-  const broadcastSettingsSaved = useCallback(async (payload: Record<string, unknown>) => {
+  const broadcastSettingsSaved = useCallback(async (payload: SettingsSavedPayload) => {
     await emit("neuropen://settings-saved", payload);
   }, []);
 
@@ -418,8 +419,7 @@ export default function Settings() {
   );
 
   const currentSttModelChoice = useMemo(() => {
-    const matchedLocalModel = localModels.find((model) => model.modelPath === sttModelPath)
-      ?? localModels.find((model) => model.active);
+    const matchedLocalModel = localModels.find((model) => model.modelPath === sttModelPath);
     return sttEngine === "openAi"
       ? normalizeOpenAiSttModel(sttModelPath)
       : matchedLocalModel?.id ?? DEFAULT_OPENAI_STT_MODEL;
@@ -615,10 +615,6 @@ export default function Settings() {
       .then((capabilities) => setLocalSttAvailable(capabilities.localAvailable))
       .catch(() => setLocalSttAvailable(false));
 
-    settingsService.hasApiKey()
-      .then((hasKey) => setApiKeySet(hasKey))
-      .catch(() => setApiKeySet(false));
-
     settingsService.hasSttApiKey()
       .then((hasKey) => setSttApiKeySet(hasKey))
       .catch(() => setSttApiKeySet(false));
@@ -655,13 +651,27 @@ export default function Settings() {
     dialogHotkey,
     hotkey,
     screenshotHotkey,
-    setApiKeySet,
     setDialogHotkey,
     setHotkey,
     setLaunchOnStartup,
     setLocalSttAvailable,
     setScreenshotHotkey,
   ]);
+
+  // Each provider keeps its own key, so refresh the badge and drop a half-typed
+  // key when the provider changes.
+  useEffect(() => {
+    let stale = false;
+    setApiKeyInput("");
+    settingsService.hasApiKey(llmProvider)
+      .catch(() => false)
+      .then((hasKey) => {
+        if (!stale) setApiKeySet(hasKey && !isLocalRuntimeLlmProvider(llmProvider));
+      });
+    return () => {
+      stale = true;
+    };
+  }, [llmProvider, setApiKeySet]);
 
   const loadLocalModels = useCallback(async () => {
     setLocalModelsLoading(true);
@@ -703,9 +713,6 @@ export default function Settings() {
         ...prev,
         [event.payload.modelId]: event.payload,
       }));
-      if (event.payload.status === "cancelled") {
-        setLocalModelStatus({ type: "success", message: t("settings.status.modelInstallCancelled") });
-      }
     }).then((dispose) => {
       if (disposed) {
         dispose();
@@ -718,7 +725,7 @@ export default function Settings() {
       disposed = true;
       unlistenProgress?.();
     };
-  }, [t]);
+  }, []);
 
   useEffect(() => {
     let disposed = false;
@@ -812,13 +819,17 @@ export default function Settings() {
       return true;
     } catch (error) {
       console.error(`[Settings] ${action}_local_stt_model failed:`, error);
+      if (/cancelled/i.test(String(error))) {
+        setLocalModelStatus({ type: "success", message: t("settings.status.modelInstallCancelled") });
+        return true;
+      }
       setLocalModelStatus({ type: "error", message: errorMessage });
       return false;
     } finally {
       setLocalModelBusyId("");
       setLocalModelBusyAction("");
     }
-  }, [loadLocalModels]);
+  }, [loadLocalModels, t]);
 
   const withTtsModelBusy = useCallback(async (
     modelId: string,
@@ -837,19 +848,25 @@ export default function Settings() {
       return true;
     } catch (error) {
       console.error(`[Settings] ${action}_local_tts_model failed:`, error);
+      if (/cancelled/i.test(String(error))) {
+        setTtsModelStatus({ type: "success", message: t("settings.status.modelInstallCancelled") });
+        return true;
+      }
       setTtsModelStatus({ type: "error", message: errorMessage });
       return false;
     } finally {
       setTtsModelBusyId("");
       setTtsModelBusyAction("");
     }
-  }, [loadLocalTtsModels]);
+  }, [loadLocalTtsModels, t]);
 
   const handleSaveApiKey = useCallback(() => {
     setApiKeySaveStatus("saving");
-    settingsService.setApiKey(apiKeyInput)
+    settingsService.setApiKey(llmProvider, apiKeyInput)
       .then(() => {
-        setApiKeySet(apiKeyInput.length > 0);
+        if (useAppStore.getState().llmProvider === llmProvider) {
+          setApiKeySet(apiKeyInput.length > 0);
+        }
         setApiKeyInput("");
         setApiKeySaveStatus("saved");
         setTimeout(() => setApiKeySaveStatus(""), STATUS_RESET_MS);
@@ -858,7 +875,7 @@ export default function Settings() {
         setApiKeySaveStatus("error");
         setTimeout(() => setApiKeySaveStatus(""), STATUS_RESET_MS);
       });
-  }, [apiKeyInput, setApiKeySet]);
+  }, [apiKeyInput, llmProvider, setApiKeySet]);
 
   const handleSaveSttApiKey = useCallback(() => {
     setSttApiKeySaveStatus("saving");
@@ -883,6 +900,7 @@ export default function Settings() {
       | "selectionEnabled"
       | "screenshotEnabled"
       | "historyEnabled"
+      | "incognito"
       | "preferenceLearningEnabled"
       | "contextAwareTone"
       | "modeAStreamOutput"
@@ -1210,6 +1228,10 @@ export default function Settings() {
         attachments: attachments.map(toQuickActionAttachment),
       };
       const nextCommands = [...quickActionDraftCommands, nextCommand];
+      if (!retainedAttachmentsFit(nextCommands)) {
+        setPanelMessage("quickAction", "error", t("preview.documentStorageFull"));
+        return;
+      }
       setQuickActionDraftCommands(nextCommands);
       await commitQuickActionCommands(nextCommands);
       setPanelMessage("quickAction", "success", t("preview.documentQuickActionSaved"));
@@ -2017,7 +2039,7 @@ export default function Settings() {
                       {apiKeySet && <p className="mt-1 text-xs text-green-600">{t("settings.llm.apiKeySet")}</p>}
                       <div className="mt-2 flex gap-2">
                         <input type="password" className="settings-input-compact flex-1 font-mono" value={apiKeyInput} onChange={(event) => setApiKeyInput(event.target.value)} placeholder={apiKeySet ? "••••••••" : t("settings.llm.apiKeyPlaceholder")} />
-                        <button type="button" onClick={handleSaveApiKey} disabled={!apiKeyInput || apiKeySaveStatus === "saving"} className="btn-primary px-4 py-2 text-sm disabled:opacity-40">
+                        <button type="button" onClick={handleSaveApiKey} disabled={!apiKeyInput || localLlmProviderSelected || apiKeySaveStatus === "saving"} className="btn-primary px-4 py-2 text-sm disabled:opacity-40">
                           {apiKeySaveStatus === "saving" ? t("settings.llm.saving") : t("settings.llm.save")}
                         </button>
                       </div>
@@ -2075,7 +2097,7 @@ export default function Settings() {
       case "history":
         return (
           <WorkspaceShell {...sectionMeta.history} status={panelMessages.history}>
-            <SettingsHistorySection draftHistoryEnabled={historyEnabled} draftPreferenceLearningEnabled={preferenceLearningEnabled} onToggleHistory={() => void handleToggleSetting("history", setHistoryEnabled, "historyEnabled", !historyEnabled)} onTogglePreferenceLearning={() => void handleToggleSetting("history", setPreferenceLearningEnabled, "preferenceLearningEnabled", !preferenceLearningEnabled)} t={t} />
+            <SettingsHistorySection draftHistoryEnabled={historyEnabled} draftIncognito={incognito} draftPreferenceLearningEnabled={preferenceLearningEnabled} onToggleHistory={() => void handleToggleSetting("history", setHistoryEnabled, "historyEnabled", !historyEnabled)} onToggleIncognito={() => void handleToggleSetting("history", setIncognito, "incognito", !incognito)} onTogglePreferenceLearning={() => void handleToggleSetting("history", setPreferenceLearningEnabled, "preferenceLearningEnabled", !preferenceLearningEnabled)} t={t} />
           </WorkspaceShell>
         );
       default:

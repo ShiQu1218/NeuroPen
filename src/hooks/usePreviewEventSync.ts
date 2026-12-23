@@ -1,18 +1,11 @@
 import { emit, listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
-import {
-  useAppStore,
-  type AppLanguage,
-  type AppProfile,
-  type CustomLanguageVariant,
-  type PreferredLanguage,
-  type QuickActionCommand,
-  type ThemePreference,
-} from "../store/useAppStore";
+import { useAppStore } from "../store/useAppStore";
 import type { PreviewSourceMode } from "../utils/previewWindow";
 import type { PreviewAttachment } from "../utils/previewAttachments";
 import { resetPreviewWindowSize } from "../utils/previewLayout";
+import { applySettingsToStore, type SettingsSavedPayload } from "../utils/settingsSync";
 
 export interface PreviewSession {
   generation: number;
@@ -53,8 +46,6 @@ export function usePreviewEventSync({
       return !!requestId && !!activeRequestId && requestId.trim() === activeRequestId;
     };
 
-    const state = useAppStore.getState();
-
     void (async () => {
       const register = async <T,>(event: string, handler: (e: { payload: T }) => void) => {
         const unlistenEvent = await listen<T>(event, handler);
@@ -75,6 +66,12 @@ export function usePreviewEventSync({
           currentState.setLlmDurationMs(Date.now() - llmStartTime);
         }
         currentState.setLlmOutput(currentState.llmOutput + event.payload.text);
+      });
+
+      await register<{ truncated: boolean; requestId?: string }>("llm://result", (event) => {
+        if (event.payload.truncated && matchesActiveRequest(event.payload.requestId)) {
+          useAppStore.getState().setLlmTruncated(true);
+        }
       });
 
       await register<{ requestId?: string }>("llm://done", (event) => {
@@ -186,93 +183,18 @@ export function usePreviewEventSync({
         });
       });
 
-      await register<{ text: string }>("neuropen://preview-static-output", (event) => {
+      await register<{ text: string; truncated?: boolean }>("neuropen://preview-static-output", (event) => {
         const currentState = useAppStore.getState();
         currentState.setLlmOutput(event.payload.text ?? "");
+        currentState.setLlmTruncated(!!event.payload.truncated);
         currentState.setIsLlmLoading(false);
         currentState.setLlmError("");
       });
 
-      await register<{
-        llmProvider?: "openAi" | "gemini" | "claude" | "grok" | "openRouter" | "ollama" | "llamaCpp" | "lmStudio" | "qwen" | "doubao" | "deepseek";
-        llmModel?: string;
-        llmModelOptions?: string[];
-        language?: AppLanguage;
-        themePreference?: ThemePreference;
-        preferredLanguage?: PreferredLanguage;
-        customLanguageVariants?: CustomLanguageVariant[];
-        modeAPrompt?: string;
-        modeBPrompt?: string;
-        modeCPrompt?: string;
-        modeAStreamOutput?: boolean;
-        modeBStreamOutput?: boolean;
-        contextAwareTone?: boolean;
-        ttsVoice?: string;
-        ttsRate?: string;
-        ttsPitch?: string;
-        quickActionCommands?: QuickActionCommand[];
-        preferenceLearningEnabled?: boolean;
-        appProfiles?: AppProfile[];
-      }>("neuropen://settings-saved", (event) => {
-        if (event.payload.llmProvider) {
-          state.setLlmProvider(event.payload.llmProvider);
-        }
-        if (event.payload.llmModel) {
-          state.setLlmModel(event.payload.llmModel);
-        }
-        if (event.payload.llmModelOptions) {
-          state.setLlmModelOptions(event.payload.llmModelOptions);
-        }
-        if (event.payload.language) {
-          state.setLanguage(event.payload.language);
-        }
-        if (event.payload.themePreference) {
-          state.setThemePreference(event.payload.themePreference);
-        }
-        if (event.payload.customLanguageVariants) {
-          state.setCustomLanguageVariants(event.payload.customLanguageVariants);
-        }
-        if (event.payload.preferredLanguage) {
-          state.setPreferredLanguage(event.payload.preferredLanguage);
-        }
-        if (typeof event.payload.modeAPrompt === "string") {
-          state.setModeAPrompt(event.payload.modeAPrompt);
-        }
-        if (typeof event.payload.modeBPrompt === "string") {
-          state.setModeBPrompt(event.payload.modeBPrompt);
-        }
-        if (typeof event.payload.modeCPrompt === "string") {
-          state.setModeCPrompt(event.payload.modeCPrompt);
-        }
-        if (typeof event.payload.modeAStreamOutput === "boolean") {
-          state.setModeAStreamOutput(event.payload.modeAStreamOutput);
-        }
-        if (typeof event.payload.modeBStreamOutput === "boolean") {
-          state.setModeBStreamOutput(event.payload.modeBStreamOutput);
-        }
-        // Preview follow-up requests reuse app-profile and TTS settings from the
-        // shared store, so keep this window in sync without requiring a reopen.
-        if (typeof event.payload.contextAwareTone === "boolean") {
-          state.setContextAwareTone(event.payload.contextAwareTone);
-        }
-        if (typeof event.payload.ttsVoice === "string") {
-          state.setTtsVoice(event.payload.ttsVoice);
-        }
-        if (typeof event.payload.ttsRate === "string") {
-          state.setTtsRate(event.payload.ttsRate);
-        }
-        if (typeof event.payload.ttsPitch === "string") {
-          state.setTtsPitch(event.payload.ttsPitch);
-        }
-        if (event.payload.quickActionCommands) {
-          state.setQuickActionCommands(event.payload.quickActionCommands);
-        }
-        if (typeof event.payload.preferenceLearningEnabled === "boolean") {
-          state.setPreferenceLearningEnabled(event.payload.preferenceLearningEnabled);
-        }
-        if (event.payload.appProfiles) {
-          state.setAppProfiles(event.payload.appProfiles);
-        }
+      // Preview follow-up requests reuse app-profile and TTS settings from the
+      // shared store, so keep this window in sync without requiring a reopen.
+      await register<SettingsSavedPayload>("neuropen://settings-saved", (event) => {
+        applySettingsToStore(event.payload);
       });
 
       await register("tts://start", () => {

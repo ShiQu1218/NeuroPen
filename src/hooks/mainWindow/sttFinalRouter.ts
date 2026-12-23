@@ -29,12 +29,18 @@ import {
   resolveLanguageVariantPromptInstructionForText,
 } from "../../utils/languageVariants";
 
+/** What the user was pointing at when a recording started. */
+export interface RecordingTarget {
+  focusSessionId?: number;
+  selectedText: string;
+}
+
 interface RegisterSttFinalRouterParams {
   safeRegister: SafeRegister;
   t: TranslateFn;
   setStatusMsg: StatusSetter;
   setSttError: ErrorSetter;
-  takeFocusSessionId: () => number | undefined;
+  takeRecording: () => RecordingTarget | undefined;
 }
 
 export async function registerSttFinalRouter({
@@ -42,15 +48,15 @@ export async function registerSttFinalRouter({
   t,
   setStatusMsg,
   setSttError,
-  takeFocusSessionId,
+  takeRecording,
 }: RegisterSttFinalRouterParams) {
   await safeRegister<{ text: string }>("stt://final", async (event) => {
     // This is the main mode handoff: raw final STT arrives here and then branches
     // into direct injection, selected-text editing, or assistant-preview flows.
     const transcript = event.payload.text;
-    // Consume the session that was queued when this recording stopped. A newer
-    // recording may already have started by the time this async event runs.
-    const focusSessionId = takeFocusSessionId();
+    // Consume the target that was queued when this recording stopped. A newer
+    // recording or selection may already exist by the time this event runs.
+    const { focusSessionId, selectedText } = takeRecording() ?? { selectedText: "" };
     if (import.meta.env.DEV) console.log("[App] stt://final:", transcript);
     if (!transcript.trim()) {
       setStatusMsg(t("status.noValidSpeech"));
@@ -59,19 +65,24 @@ export async function registerSttFinalRouter({
     }
 
     const store = useAppStore.getState();
-    store.setTranscript(transcript);
     const resetLlmRequestState = createLlmRequestStateReset(store);
+    // A lost target must not cost the user the dictation: every mode can still
+    // show its text in the preview, so report the failure instead of throwing.
     const bindRequestFocus = async (requestId: string) => {
-      if (!focusSessionId) {
-        throw new Error("輸入目標工作階段已遺失，請重新開始操作");
+      if (!focusSessionId) return false;
+      try {
+        await mainWindowService.bindFocusSession(requestId, focusSessionId);
+        return true;
+      } catch (err) {
+        console.warn("[App] bind focus session failed:", err);
+        return false;
       }
-      await mainWindowService.bindFocusSession(requestId, focusSessionId);
     };
 
     try {
       const result = await mainWindowService.routeTranscript(
         transcript,
-        store.selectedText || null,
+        selectedText || null,
         store.wakeWord,
         store.incognito,
       );
@@ -82,7 +93,7 @@ export async function registerSttFinalRouter({
 
       // Resolve window title and app profile for all modes
       const windowTitle = store.contextAwareTone
-        ? await mainWindowService.getForegroundWindowTitle()
+        ? await mainWindowService.getForegroundWindowTitle().catch(() => "")
         : "";
 
       if (mode === "A") {
@@ -98,14 +109,9 @@ export async function registerSttFinalRouter({
           store.translationTarget &&
           store.translationTarget !== "off" &&
           !store.incognito;
-        const llmNeedsApiKey =
-          store.llmProvider !== "ollama" &&
-          store.llmProvider !== "llamaCpp" &&
-          store.llmProvider !== "lmStudio";
-        let llmReady = true;
-        if (llmNeedsApiKey && (shouldRefine || shouldTranslate)) {
-          llmReady = await mainWindowService.hasLlmApiKey().catch(() => false);
-        }
+        const llmReady =
+          (shouldRefine || shouldTranslate) &&
+          (await mainWindowService.hasLlmApiKey(store.llmProvider).catch(() => false));
         const effectiveA = resolveEffectiveProfile(store, windowTitle, "A");
         const toneHint = effectiveA.toneHint;
         const effectiveOutputModeA = effectiveA.outputMode;
@@ -258,10 +264,20 @@ export async function registerSttFinalRouter({
           ? normalizeStructuredText(finalText)
           : normalizePlainTextOutput(finalText);
 
-        // A profile can opt a specific app back into direct paste even when the
-        // global Mode A behavior is preview-first.
-        const shouldDirectPasteModeA = effectiveA.directPaste === true;
-        if (effectiveOutputModeA === "PreviewStream" && !shouldDirectPasteModeA) {
+        const saveModeAHistory = () =>
+          saveHistoryIfAllowed(store, {
+            mode: "A",
+            inputText: result.transcript,
+            instruction: "",
+            output: finalText,
+            provider: usedLlmForModeA ? store.llmProvider : "",
+            model: usedLlmForModeA ? store.llmModel : "",
+            requestId: modeARequestId,
+            preferenceCategoryKey: modeACategory.key,
+            preferenceCategoryLabel: modeACategory.label,
+          });
+        const showModeAInPreview = async () => {
+          saveModeAHistory();
           store.setLastSelectedText(finalText);
           store.setLastInstruction("");
           store.setCurrentRequestContext({
@@ -277,19 +293,13 @@ export async function registerSttFinalRouter({
             preferenceCategoryKey: modeACategory.key,
             preferenceCategoryLabel: modeACategory.label,
           });
+        };
 
-          saveHistoryIfAllowed(store, {
-            mode: "A",
-            inputText: result.transcript,
-            instruction: "",
-            output: finalText,
-            provider: usedLlmForModeA ? store.llmProvider : "",
-            model: usedLlmForModeA ? store.llmModel : "",
-            requestId: modeARequestId,
-            preferenceCategoryKey: modeACategory.key,
-            preferenceCategoryLabel: modeACategory.label,
-          });
-
+        // A profile can opt a specific app back into direct paste even when the
+        // global Mode A behavior is preview-first.
+        const shouldDirectPasteModeA = effectiveA.directPaste === true;
+        if (effectiveOutputModeA === "PreviewStream" && !shouldDirectPasteModeA) {
+          await showModeAInPreview();
           if (postInjectWarning) {
             setStatusMsg(postInjectWarning);
             setReadyStatus(setStatusMsg, t, 3500);
@@ -300,32 +310,27 @@ export async function registerSttFinalRouter({
         }
 
         setStatusMsg(t("status.injectingText"));
-        const ok = await mainWindowService.verifyFocus(focusSessionId);
-        if (!ok) {
+        const targetReady =
+          !!focusSessionId &&
+          (await mainWindowService.verifyFocus(focusSessionId).catch(() => false));
+        if (!targetReady) {
+          await restoreClipboardAfterFailure("Mode A focus change", focusSessionId);
+          await showModeAInPreview();
           setStatusMsg(t("status.focusChangedCancelInject"));
-          await mainWindowService.restoreClipboard(focusSessionId);
+          setReadyStatus(setStatusMsg, t, 3500);
           return;
         }
         try {
           await mainWindowService.injectText(finalText, true, focusSessionId);
         } catch (err) {
           await restoreClipboardAfterFailure("Mode A inject failure", focusSessionId);
-          throw err;
+          await showModeAInPreview();
+          setRouteFailureStatus(setStatusMsg, t, err instanceof Error ? err.message : String(err));
+          return;
         }
+        saveModeAHistory();
         await new Promise((r) => setTimeout(r, 150));
         await mainWindowService.restoreClipboard(focusSessionId);
-
-        saveHistoryIfAllowed(store, {
-          mode: "A",
-          inputText: result.transcript,
-          instruction: "",
-          output: finalText,
-          provider: usedLlmForModeA ? store.llmProvider : "",
-          model: usedLlmForModeA ? store.llmModel : "",
-          requestId: modeARequestId,
-          preferenceCategoryKey: modeACategory.key,
-          preferenceCategoryLabel: modeACategory.label,
-        });
 
         const injectSuccessStatus = usedLlmForModeA
           ? t("status.llmProcessedInjected")
@@ -349,20 +354,20 @@ export async function registerSttFinalRouter({
           await getPreferenceSummaryIfEnabled(store, modeB2Category.key),
         );
         const modeB2PreferredLanguage = resolveLanguageVariantPromptInstructionForText(
-          `${store.selectedText}\n${result.transcript}`,
+          `${selectedText}\n${result.transcript}`,
           effectiveB2.languagePreferences,
           store.customLanguageVariants,
           store.sttLanguage,
         );
 
-        resetLlmRequestState(store.selectedText, result.transcript);
+        resetLlmRequestState(selectedText, result.transcript);
         store.setCurrentRequestContext({
           requestId: modeB2RequestId,
           preferenceCategoryKey: modeB2Category.key,
           preferenceCategoryLabel: modeB2Category.label,
         });
         store.setCurrentFeedbackRating(null);
-        await openPreviewTextSession("B2", store.selectedText, result.transcript, undefined, {
+        await openPreviewTextSession("B2", selectedText, result.transcript, undefined, {
           promptAppendix: effectiveB2.promptAppendix,
           preferredLanguage: modeB2PreferredLanguage,
           requestId: modeB2RequestId,
@@ -373,7 +378,7 @@ export async function registerSttFinalRouter({
         setStatusMsg(t("status.llmProcessing"));
         try {
           await mainWindowService.callLlm({
-            selectedText: store.selectedText,
+            selectedText,
             instruction: result.transcript,
             outputMode: "PreviewStream",
             provider: store.llmProvider,
@@ -402,13 +407,14 @@ export async function registerSttFinalRouter({
         const effectiveC = resolveEffectiveProfile(store, windowTitle, "C");
         const modeCCategory = buildOtherPreferenceCategory(t("history.preferenceOther"));
         const modeCRequestId = generatePreferenceRequestId();
-        await bindRequestFocus(modeCRequestId);
+        const targetBound = await bindRequestFocus(modeCRequestId);
         const modeCPromptOverride = buildPromptOverride(
           store.modeCPrompt,
           effectiveC.promptAppendix,
           await getPreferenceSummaryIfEnabled(store, modeCCategory.key),
         );
-        const effectiveOutputModeC = effectiveC.outputMode;
+        // Without a target there is nowhere to paste, so show the answer instead.
+        const effectiveOutputModeC = targetBound ? effectiveC.outputMode : "PreviewStream";
         const modeCPreferredLanguage = resolveLanguageVariantPromptInstructionForText(
           result.transcript,
           effectiveC.languagePreferences,
@@ -423,14 +429,16 @@ export async function registerSttFinalRouter({
           preferenceCategoryLabel: modeCCategory.label,
         });
         store.setCurrentFeedbackRating(null);
-        if (effectiveOutputModeC === "PreviewStream") {
-          await openPreviewTextSession("C", "", result.transcript, undefined, {
+        const showModeCInPreview = (output?: string, truncated?: boolean) =>
+          openPreviewTextSession("C", "", result.transcript, output, {
             promptAppendix: effectiveC.promptAppendix,
             preferredLanguage: modeCPreferredLanguage,
             requestId: modeCRequestId,
             preferenceCategoryKey: modeCCategory.key,
             preferenceCategoryLabel: modeCCategory.label,
-          });
+          }, truncated);
+        if (effectiveOutputModeC === "PreviewStream") {
+          await showModeCInPreview();
         }
 
         setStatusMsg(t("status.llmProcessing"));
@@ -456,6 +464,15 @@ export async function registerSttFinalRouter({
           const reason = err instanceof Error ? err.message : String(err);
           store.setLlmError(reason);
           await restoreClipboardAfterFailure("Mode C failure", focusSessionId);
+          if (effectiveOutputModeC === "DirectInject") {
+            // The answer is published just before the paste, but that event can
+            // still be in flight when the failed call returns.
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            const latest = useAppStore.getState();
+            if (latest.currentRequestId === modeCRequestId && latest.llmOutput.trim()) {
+              await showModeCInPreview(latest.llmOutput, latest.llmTruncated);
+            }
+          }
           setRouteFailureStatus(setStatusMsg, t, reason);
         } finally {
           store.setIsLlmLoading(false);

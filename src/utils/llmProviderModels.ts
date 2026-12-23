@@ -7,12 +7,6 @@ import {
 } from "../store/appStoreDefaults";
 import type { LlmProvider } from "../store/useAppStore";
 
-export interface LlmSettingsSavedPayload {
-  llmProvider?: LlmProvider;
-  llmModel?: string;
-  llmModelOptions?: string[];
-}
-
 export interface ResolvedLlmProviderModelState {
   nextModel: string;
   nextOptions: string[];

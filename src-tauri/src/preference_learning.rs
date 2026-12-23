@@ -1,4 +1,4 @@
-use crate::history::{self, FeedbackRating};
+use crate::history::{self, persist_mutation, FeedbackRating};
 use crate::llm::{self, LlmProvider};
 use crate::stt;
 use dirs::data_dir;
@@ -155,23 +155,6 @@ fn save_to_disk(store: &PreferenceLearningStore) -> Result<(), String> {
         .map_err(|error| format!("Failed to serialize preference learning data: {error}"))?;
     history::atomic_write_file(&PREFERENCE_FILE, text.as_bytes())
         .map_err(|error| format!("Failed to save preference learning data: {error}"))
-}
-
-fn persist_mutation<T, R>(
-    state: &mut T,
-    mutate: impl FnOnce(&mut T) -> R,
-    persist: impl FnOnce(&T) -> Result<(), String>,
-) -> Result<R, String>
-where
-    T: Clone,
-{
-    let previous = state.clone();
-    let result = mutate(state);
-    if let Err(error) = persist(state) {
-        *state = previous;
-        return Err(error);
-    }
-    Ok(result)
 }
 
 fn category_version(store: &PreferenceLearningStore, category_key: &str) -> u64 {
@@ -463,14 +446,7 @@ fn normalize_summary(summary: &str) -> String {
 }
 
 async fn analyze_snapshot(snapshot: &AnalysisSnapshot) -> Result<String, String> {
-    let api_key = if matches!(
-        snapshot.analysis_provider,
-        LlmProvider::Ollama | LlmProvider::LlamaCpp | LlmProvider::LmStudio
-    ) {
-        String::new()
-    } else {
-        stt::get_api_key()?
-    };
+    let api_key = stt::get_api_key(&snapshot.analysis_provider)?;
     let (system_prompt, user_message) = build_analysis_prompt(snapshot);
     let summary = llm::call_custom_prompt_text(
         &api_key,
@@ -894,19 +870,6 @@ mod tests {
             "Stale summary".to_string()
         ));
         assert!(store.summaries.is_empty());
-    }
-
-    #[test]
-    fn failed_persistence_rolls_back_memory_mutation() {
-        let mut state = vec!["before".to_string()];
-        let result = persist_mutation(
-            &mut state,
-            |state| state.push("after".to_string()),
-            |_| Err("disk full".to_string()),
-        );
-
-        assert_eq!(result, Err("disk full".to_string()));
-        assert_eq!(state, vec!["before".to_string()]);
     }
 
     #[test]

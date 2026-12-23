@@ -1,3 +1,5 @@
+import type { QuickActionCommand } from "../store/useAppStore";
+
 export interface PreviewImageAttachment {
   kind: "image";
   name: string;
@@ -18,8 +20,23 @@ export interface PreviewTextAttachment {
 export type PreviewAttachment = PreviewImageAttachment | PreviewTextAttachment;
 
 export const MAX_ATTACHMENT_CONTEXT_CHARS = 24_000;
+// shortcut: retained documents share the ~5M character localStorage quota with all
+// settings, move them to files on disk if users need more than this.
+export const MAX_RETAINED_ATTACHMENT_CHARS = 2_000_000;
 export const DEFAULT_RETAINED_DOCUMENT_INSTRUCTION =
   "Use the attached document content as reference together with the selected text. Answer directly if the selected text is a question; otherwise provide the most relevant response based on the document.";
+
+/** Going over the storage quota makes every later settings save fail. */
+export function retainedAttachmentsFit(commands: QuickActionCommand[]) {
+  const total = commands
+    .flatMap((command) => command.attachments ?? [])
+    .reduce(
+      (sum, attachment) =>
+        sum + (attachment.kind === "image" ? attachment.base64Data : attachment.textContent).length,
+      0,
+    );
+  return total <= MAX_RETAINED_ATTACHMENT_CHARS;
+}
 
 export function resolveRetainedDocumentInstruction(instruction: string | null | undefined) {
   return instruction?.trim() || DEFAULT_RETAINED_DOCUMENT_INSTRUCTION;

@@ -1,13 +1,19 @@
+use once_cell::sync::Lazy;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::neuropen_dir;
+use crate::llm::LlmProvider;
 
 const KEYRING_SERVICE: &str = "neuropen";
-const KEYRING_LLM_USER: &str = "llm-api-key";
+/// Shared entry used before keys were stored per provider; only read for migration.
+const KEYRING_LEGACY_LLM_USER: &str = "llm-api-key";
 const KEYRING_STT_USER: &str = "stt-api-key";
 
-static API_KEY_CACHE: Mutex<Option<String>> = Mutex::new(None);
+/// LLM keys by credential store user name.
+static API_KEY_CACHE: Lazy<Mutex<HashMap<String, String>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
 static STT_API_KEY_CACHE: Mutex<Option<String>> = Mutex::new(None);
 
 fn api_key_file_path() -> Result<PathBuf, String> {
@@ -102,30 +108,90 @@ fn migrate_key_file_to_keyring(file_path: &std::path::Path, keyring_user: &str) 
     }
 }
 
-pub(crate) fn set_api_key(key: String) -> Result<(), String> {
+fn keyring_user(provider: &LlmProvider) -> Result<String, String> {
+    let name = serde_json::to_value(provider).map_err(|e| e.to_string())?;
+    let name = name.as_str().ok_or("Unknown LLM provider")?;
+    Ok(format!("llm-api-key-{name}"))
+}
+
+/// Decides which provider a key from the old shared entry belongs to. Keys without a
+/// provider-specific prefix belong to the provider the user is working with.
+fn legacy_key_owner(key: &str, current: &LlmProvider) -> LlmProvider {
+    [
+        ("sk-ant-", LlmProvider::Claude),
+        ("sk-or-", LlmProvider::OpenRouter),
+        ("sk-proj-", LlmProvider::OpenAi),
+        ("AIza", LlmProvider::Gemini),
+        ("xai-", LlmProvider::Grok),
+    ]
+    .into_iter()
+    .find(|(prefix, _)| key.starts_with(prefix))
+    .map_or_else(|| current.clone(), |(_, owner)| owner)
+}
+
+/// Moves the old shared key to its provider. The shared entry is only removed after the
+/// key is stored, so a failed migration is retried on the next call.
+fn migrate_legacy_api_key(current: &LlmProvider) -> Result<(), String> {
+    let legacy_path = api_key_file_path()?;
+    let legacy_key = match keyring_read(KEYRING_LEGACY_LLM_USER)? {
+        Some(key) => key,
+        None => match std::fs::read_to_string(&legacy_path) {
+            Ok(contents) if !contents.trim().is_empty() => contents.trim().to_string(),
+            _ => return Ok(()),
+        },
+    };
+    let owner = keyring_user(&legacy_key_owner(&legacy_key, current))?;
+    if keyring_read(&owner)?.is_none() {
+        keyring_set(&owner, &legacy_key)?;
+    }
+    keyring_delete(KEYRING_LEGACY_LLM_USER)?;
+    remove_key_file(&legacy_path)
+}
+
+pub(crate) fn set_api_key(provider: &LlmProvider, key: String) -> Result<(), String> {
+    if provider.is_local() {
+        return Err("Local LLM providers do not use an API key".into());
+    }
     let key = key.trim().to_string();
-    let path = api_key_file_path()?;
+    let user = keyring_user(provider)?;
     let mut cache = API_KEY_CACHE
         .lock()
         .map_err(|e| format!("Lock poisoned: {e}"))?;
 
+    migrate_legacy_api_key(provider)?;
     if key.is_empty() {
-        persist_key_and_remove_legacy(KEYRING_LLM_USER, &path, None)?;
-        *cache = None;
+        keyring_delete(&user)?;
+        cache.remove(&user);
     } else {
-        persist_key_and_remove_legacy(KEYRING_LLM_USER, &path, Some(&key))?;
-        *cache = Some(key);
+        keyring_set(&user, &key)?;
+        cache.insert(user, key);
     }
     Ok(())
 }
 
-pub(crate) fn has_api_key() -> bool {
-    if let Ok(guard) = API_KEY_CACHE.lock() {
-        if guard.is_some() {
-            return true;
-        }
+pub(crate) fn has_api_key(provider: &LlmProvider) -> bool {
+    get_api_key(provider).is_ok()
+}
+
+/// Returns the key stored for this provider, or an empty key for local providers.
+pub(crate) fn get_api_key(provider: &LlmProvider) -> Result<String, String> {
+    if provider.is_local() {
+        return Ok(String::new());
     }
-    get_api_key().is_ok()
+    let user = keyring_user(provider)?;
+    let mut cache = API_KEY_CACHE
+        .lock()
+        .map_err(|e| format!("Lock poisoned: {e}"))?;
+    if let Some(key) = cache.get(&user) {
+        return Ok(key.clone());
+    }
+    if let Err(error) = migrate_legacy_api_key(provider) {
+        eprintln!("[api_keys] Failed to migrate the shared LLM key: {error}");
+    }
+    let key =
+        keyring_read(&user)?.ok_or("未設定此 LLM 供應商的 API Key。請在設定中填入 API Key。")?;
+    cache.insert(user, key.clone());
+    Ok(key)
 }
 
 pub(crate) fn set_stt_api_key(key: String) -> Result<(), String> {
@@ -180,28 +246,32 @@ pub(crate) fn get_stt_api_key() -> Result<String, String> {
     Err("未設定 OpenAI STT API Key。請在設定中填入 STT API Key。".to_string())
 }
 
-pub(crate) fn get_api_key() -> Result<String, String> {
-    if let Ok(guard) = API_KEY_CACHE.lock() {
-        if let Some(ref key) = *guard {
-            return Ok(key.clone());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_key_goes_to_the_provider_its_format_names() {
+        for (key, owner) in [
+            ("sk-ant-api03-x", LlmProvider::Claude),
+            ("sk-or-v1-x", LlmProvider::OpenRouter),
+            ("sk-proj-x", LlmProvider::OpenAi),
+            ("AIzaSyX", LlmProvider::Gemini),
+            ("xai-x", LlmProvider::Grok),
+            ("sk-0123456789", LlmProvider::Deepseek),
+        ] {
+            assert_eq!(legacy_key_owner(key, &LlmProvider::Deepseek), owner);
         }
     }
-    if let Some(key) = keyring_get(KEYRING_LLM_USER) {
-        if let Ok(mut cache) = API_KEY_CACHE.lock() {
-            *cache = Some(key.clone());
-        }
-        return Ok(key);
-    }
-    if let Ok(path) = api_key_file_path() {
-        if path.is_file() {
-            migrate_key_file_to_keyring(&path, KEYRING_LLM_USER);
-            if let Some(key) = keyring_get(KEYRING_LLM_USER) {
-                if let Ok(mut cache) = API_KEY_CACHE.lock() {
-                    *cache = Some(key.clone());
-                }
-                return Ok(key);
-            }
+
+    #[test]
+    fn local_providers_do_not_read_a_cloud_api_key() {
+        for provider in [
+            LlmProvider::Ollama,
+            LlmProvider::LlamaCpp,
+            LlmProvider::LmStudio,
+        ] {
+            assert_eq!(get_api_key(&provider), Ok(String::new()));
         }
     }
-    Err("未設定 OpenAI API Key。請在設定中填入 API Key。".to_string())
 }

@@ -20,6 +20,7 @@ import {
   DEFAULT_RETAINED_DOCUMENT_INSTRUCTION,
   buildAttachmentInstruction,
   resolveRetainedDocumentInstruction,
+  retainedAttachmentsFit,
   type PreviewAttachment,
 } from "../utils/previewAttachments";
 import {
@@ -132,6 +133,7 @@ export function usePreviewWindowController() {
   const { t } = useI18n();
 
   const llmOutput = useAppStore((state) => state.llmOutput);
+  const llmTruncated = useAppStore((state) => state.llmTruncated);
   const isLlmLoading = useAppStore((state) => state.isLlmLoading);
   const llmError = useAppStore((state) => state.llmError);
   const incognito = useAppStore((state) => state.incognito);
@@ -529,6 +531,10 @@ export function usePreviewWindowController() {
         attachments: commandAttachments,
       };
       const nextCommands = [...state.quickActionCommands, nextCommand];
+      if (!retainedAttachmentsFit(nextCommands)) {
+        setLlmError(t("preview.documentStorageFull"));
+        return;
+      }
       state.setQuickActionCommands(nextCommands);
       await emit("neuropen://settings-saved", { quickActionCommands: nextCommands });
       showToast(t("preview.documentQuickActionSaved"));
@@ -763,6 +769,7 @@ export function usePreviewWindowController() {
     const output = state.llmOutput;
     if (
       state.isLlmLoading ||
+      state.llmTruncated ||
       !output.trim() ||
       !previewSession?.requestId.trim() ||
       isDragInteractionLocked() ||
@@ -941,6 +948,7 @@ export function usePreviewWindowController() {
     llmDurationMs,
     llmError,
     llmOutput,
+    llmTruncated,
     outputContentRef,
     outputRef,
     previewSession,

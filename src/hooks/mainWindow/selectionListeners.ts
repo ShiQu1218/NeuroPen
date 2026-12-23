@@ -11,6 +11,7 @@ import type { SafeRegister, SelectionListenerState, SelectionSnapshot } from "./
 interface RegisterSelectionListenersParams {
   safeRegister: SafeRegister;
   selectionState: SelectionListenerState;
+  isBusy: () => boolean;
 }
 
 function normalizeSelectionText(text: string | null | undefined) {
@@ -84,6 +85,7 @@ async function shouldPreserveQuickActionAnchor(
 export async function registerSelectionListeners({
   safeRegister,
   selectionState,
+  isBusy,
 }: RegisterSelectionListenersParams) {
   const clearQaHideTimer = () => {
     if (selectionState.qaHideTimer) {
@@ -149,8 +151,12 @@ export async function registerSelectionListeners({
       return;
     }
 
-    // Don't show Quick Action Icon while recording.
-    if (store.isRecording) return;
+    // Surfacing the icon takes a new focus lock, which would cancel the paste of
+    // a dictation that is still being recorded, transcribed or routed.
+    if (isBusy()) {
+      scheduleQaResync(240);
+      return;
+    }
     // Freeze watcher-driven UI updates while quick-action is interacting.
     if (selectionState.qaInteracting) {
       if (snapshot?.hasSelection) {

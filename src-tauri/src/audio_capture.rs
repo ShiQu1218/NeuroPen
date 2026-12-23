@@ -3,28 +3,18 @@
 //! Phase 2.1 implementation:
 //! - Opens the system default audio input device
 //! - Captures audio resampled to 16 kHz mono f32 (Whisper's expected format)
-//! - Buffers samples in a lock-free ring buffer for the STT consumer
+//! - Buffers the whole recording in memory for the STT consumer
 //! - Provides start/stop controls with thread-safe state management
-//!
-//! The ring buffer decouples the real-time audio callback from the
-//! (potentially blocking) STT processing thread.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
-use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Whisper expects 16 kHz mono f32 samples.
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 
-/// Ring buffer capacity — ~30 seconds of 16 kHz mono audio.
-const RING_BUFFER_CAPACITY: usize = TARGET_SAMPLE_RATE as usize * 30;
 static SELECTED_INPUT_DEVICE: Mutex<String> = Mutex::new(String::new());
-
-/// Type aliases for the ring buffer halves.
-type RbProd = ringbuf::HeapProd<f32>;
-type RbCons = ringbuf::HeapCons<f32>;
 
 /// Handle returned by `start()`. Dropping it stops the capture.
 ///
@@ -34,8 +24,8 @@ type RbCons = ringbuf::HeapCons<f32>;
 pub struct CaptureHandle {
     /// The cpal stream kept alive inside a wrapper.
     _stream: UnsafeStreamHolder,
-    /// Consumer half of the ring buffer.
-    consumer: Arc<Mutex<RbCons>>,
+    /// All samples captured so far (about 230 MB per hour of recording).
+    samples: Arc<Mutex<Vec<f32>>>,
     /// Flag: true while recording.
     recording: Arc<AtomicBool>,
 }
@@ -59,32 +49,21 @@ impl UnsafeStreamHolder {
 unsafe impl Send for UnsafeStreamHolder {}
 
 impl CaptureHandle {
-    /// Drain all available samples from the ring buffer into `out`.
-    /// Returns the number of samples read.
-    pub fn drain_samples(&self, out: &mut Vec<f32>) -> usize {
-        let mut consumer = self.consumer.lock().expect("consumer lock poisoned");
-        let available = consumer.occupied_len();
-        if available == 0 {
-            return 0;
-        }
-        out.reserve(available);
-        let start = out.len();
-        out.resize(start + available, 0.0);
-        let n = consumer.pop_slice(&mut out[start..]);
-        out.truncate(start + n);
-        n
-    }
-
     /// Returns true if the capture is still active.
     pub fn is_recording(&self) -> bool {
         self.recording.load(Ordering::Relaxed)
     }
 
-    /// Stop recording and release the audio stream.
-    pub fn stop(self) {
+    /// Stop recording, release the audio stream, and return the captured samples.
+    pub fn stop(self) -> Vec<f32> {
         self.recording.store(false, Ordering::SeqCst);
         // `_stream` is dropped here, which stops the cpal stream.
         println!("[audio_capture] Stopped");
+        let mut samples = self
+            .samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *samples)
     }
 }
 
@@ -120,11 +99,27 @@ fn downmix_to_mono(input: &[f32], channels: u16) -> Vec<f32> {
         .collect()
 }
 
+/// Convert one device buffer to 16 kHz mono and append it to the recording.
+fn push_f32_samples(
+    raw: &[f32],
+    src_channels: u16,
+    src_rate: u32,
+    recording: &AtomicBool,
+    samples: &Mutex<Vec<f32>>,
+) {
+    if !recording.load(Ordering::Relaxed) {
+        return;
+    }
+    let mono = downmix_to_mono(raw, src_channels);
+    let resampled = resample(&mono, src_rate);
+    if let Ok(mut samples) = samples.lock() {
+        samples.extend_from_slice(&resampled);
+    }
+}
+
 /// Start capturing audio from the default input device.
 ///
-/// Returns a `CaptureHandle` that provides:
-/// - `drain_samples()` to read buffered audio
-/// - `stop()` to end the capture
+/// Returns a `CaptureHandle` whose `stop()` ends the capture and returns the audio.
 ///
 /// # Errors
 /// Returns a descriptive string if the audio device cannot be opened.
@@ -163,31 +158,8 @@ pub fn start() -> Result<CaptureHandle, String> {
         src_rate, src_channels, sample_format
     );
 
-    // Create the ring buffer
-    let rb = ringbuf::HeapRb::<f32>::new(RING_BUFFER_CAPACITY);
-    let (producer, consumer) = rb.split();
-    let producer: Arc<Mutex<RbProd>> = Arc::new(Mutex::new(producer));
-    let consumer: Arc<Mutex<RbCons>> = Arc::new(Mutex::new(consumer));
-
+    let samples = Arc::new(Mutex::new(Vec::new()));
     let recording = Arc::new(AtomicBool::new(true));
-
-    // Shared function to push f32 samples through the pipeline
-    fn push_f32_samples(
-        raw: &[f32],
-        src_channels: u16,
-        src_rate: u32,
-        recording_flag: &AtomicBool,
-        producer: &Mutex<RbProd>,
-    ) {
-        if !recording_flag.load(Ordering::Relaxed) {
-            return;
-        }
-        let mono = downmix_to_mono(raw, src_channels);
-        let resampled = resample(&mono, src_rate);
-        if let Ok(mut prod) = producer.lock() {
-            prod.push_slice(&resampled);
-        }
-    }
 
     let err_fn = |err: cpal::StreamError| {
         eprintln!("[audio_capture] Stream error: {err}");
@@ -195,13 +167,13 @@ pub fn start() -> Result<CaptureHandle, String> {
 
     let stream = match sample_format {
         SampleFormat::F32 => {
-            let producer = producer.clone();
+            let samples = samples.clone();
             let rec = recording.clone();
             device
                 .build_input_stream(
                     &config,
                     move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                        push_f32_samples(data, src_channels, src_rate, &rec, &producer);
+                        push_f32_samples(data, src_channels, src_rate, &rec, &samples);
                     },
                     err_fn,
                     None,
@@ -209,7 +181,7 @@ pub fn start() -> Result<CaptureHandle, String> {
                 .map_err(|e| format!("Failed to build f32 input stream: {e}"))?
         }
         SampleFormat::I16 => {
-            let producer = producer.clone();
+            let samples = samples.clone();
             let rec = recording.clone();
             device
                 .build_input_stream(
@@ -217,7 +189,7 @@ pub fn start() -> Result<CaptureHandle, String> {
                     move |data: &[i16], _: &cpal::InputCallbackInfo| {
                         let f32_data: Vec<f32> =
                             data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                        push_f32_samples(&f32_data, src_channels, src_rate, &rec, &producer);
+                        push_f32_samples(&f32_data, src_channels, src_rate, &rec, &samples);
                     },
                     err_fn,
                     None,
@@ -225,7 +197,7 @@ pub fn start() -> Result<CaptureHandle, String> {
                 .map_err(|e| format!("Failed to build i16 input stream: {e}"))?
         }
         SampleFormat::U16 => {
-            let producer = producer.clone();
+            let samples = samples.clone();
             let rec = recording.clone();
             device
                 .build_input_stream(
@@ -235,7 +207,7 @@ pub fn start() -> Result<CaptureHandle, String> {
                             .iter()
                             .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
                             .collect();
-                        push_f32_samples(&f32_data, src_channels, src_rate, &rec, &producer);
+                        push_f32_samples(&f32_data, src_channels, src_rate, &rec, &samples);
                     },
                     err_fn,
                     None,
@@ -255,7 +227,7 @@ pub fn start() -> Result<CaptureHandle, String> {
 
     Ok(CaptureHandle {
         _stream: UnsafeStreamHolder::new(stream),
-        consumer,
+        samples,
         recording,
     })
 }
@@ -275,5 +247,26 @@ pub fn list_input_devices() -> Vec<String> {
 pub fn set_input_device(name: String) {
     if let Ok(mut selected) = SELECTED_INPUT_DEVICE.lock() {
         *selected = name.trim().to_string();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recordings_longer_than_thirty_seconds_are_kept_completely() {
+        let samples = Mutex::new(Vec::new());
+        let recording = AtomicBool::new(true);
+        let one_second_stereo = vec![0.25; 48_000 * 2];
+
+        for _ in 0..40 {
+            push_f32_samples(&one_second_stereo, 2, 48_000, &recording, &samples);
+        }
+
+        assert_eq!(
+            samples.lock().unwrap().len(),
+            40 * TARGET_SAMPLE_RATE as usize
+        );
     }
 }

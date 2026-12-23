@@ -31,16 +31,17 @@ use std::{
 use tauri::Emitter;
 use tokio::sync::watch;
 
-mod formatting;
-
-const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 60;
-const LOCAL_OPENAI_COMPATIBLE_TIMEOUT_SECS: u64 = 300;
+/// Covers the whole response: long answers and local models that ingest a retained
+/// document can take minutes. An unreachable server fails at the connect timeout.
+const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 300;
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
 const LLM_REQUEST_CANCELLED: &str = "LLM request cancelled";
+const TRUNCATED_REPLY: &str = "LLM 回覆超過輸出長度上限，內容不完整，已取消貼上。";
+const CLAUDE_MAX_OUTPUT_TOKENS: u32 = 16_000;
 const PENDING_CANCELLATION_TTL: Duration = Duration::from_secs(30);
 
 /// Shared HTTP client — reuses TCP/TLS connections across LLM calls.
-static HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
+pub(crate) static HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS))
         .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
@@ -310,6 +311,13 @@ pub enum LlmProvider {
     LmStudio,
 }
 
+impl LlmProvider {
+    /// Local runtimes need no API key.
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Ollama | Self::LlamaCpp | Self::LmStudio)
+    }
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmToken {
@@ -329,7 +337,27 @@ pub struct LlmError {
 pub struct LlmResult {
     pub text: String,
     pub output_mode: OutputMode,
+    /// The provider stopped at its output limit, so the text is incomplete.
+    pub truncated: bool,
     pub request_id: Option<String>,
+}
+
+/// A finished provider response.
+#[derive(Debug, PartialEq)]
+struct LlmReply {
+    text: String,
+    truncated: bool,
+}
+
+impl LlmReply {
+    /// For callers that replace the user's text and cannot show a warning.
+    fn into_complete_text(self) -> Result<String, String> {
+        if self.truncated {
+            Err(TRUNCATED_REPLY.to_string())
+        } else {
+            Ok(self.text)
+        }
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -408,15 +436,8 @@ fn default_model(provider: &LlmProvider) -> &'static str {
     }
 }
 
-fn is_local_provider(provider: &LlmProvider) -> bool {
-    matches!(
-        provider,
-        LlmProvider::Ollama | LlmProvider::LlamaCpp | LlmProvider::LmStudio
-    )
-}
-
 fn provider_uses_bearer_auth(provider: &LlmProvider, api_key: &str) -> bool {
-    !is_local_provider(provider) && !api_key.trim().is_empty()
+    !provider.is_local() && !api_key.trim().is_empty()
 }
 
 fn with_provider_bearer_auth(
@@ -444,21 +465,6 @@ fn with_provider_headers(
 
 fn is_local_openai_compatible_provider(provider: &LlmProvider) -> bool {
     matches!(provider, LlmProvider::LlamaCpp | LlmProvider::LmStudio)
-}
-
-fn openai_compatible_request_timeout(provider: &LlmProvider) -> Duration {
-    if is_local_openai_compatible_provider(provider) {
-        Duration::from_secs(LOCAL_OPENAI_COMPATIBLE_TIMEOUT_SECS)
-    } else {
-        Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS)
-    }
-}
-
-fn with_openai_compatible_timeout(
-    request: reqwest::RequestBuilder,
-    provider: &LlmProvider,
-) -> reqwest::RequestBuilder {
-    request.timeout(openai_compatible_request_timeout(provider))
 }
 
 fn format_openai_compatible_transport_error(
@@ -595,27 +601,6 @@ fn merge_prompt_override(base_prompt: String, prompt_override: Option<&str>) -> 
     }
 }
 
-fn should_enforce_math_output(mode: PromptMode) -> bool {
-    matches!(mode, PromptMode::B | PromptMode::C)
-}
-
-#[cfg(test)]
-fn enforce_math_latex_delimiters(output: &str) -> String {
-    formatting::enforce_math_latex_delimiters(output)
-}
-
-#[cfg(test)]
-fn normalize_wikipedia_displaystyle_notation(output: &str) -> String {
-    formatting::normalize_wikipedia_displaystyle_notation(output)
-}
-
-fn normalize_math_output_if_needed(output: &str, mode: PromptMode) -> String {
-    if !should_enforce_math_output(mode) {
-        return output.to_string();
-    }
-    formatting::normalize_math_output(output)
-}
-
 fn math_output_guidance(language_hint: &str) -> String {
     format!(
         "If mathematical expressions are present, render them in valid KaTeX-compatible LaTeX. \
@@ -700,65 +685,208 @@ fn build_prompt(
     (system_prompt, user_message)
 }
 
-fn extract_openai_text(parsed: &serde_json::Value) -> Option<String> {
-    if let Some(content) = parsed["choices"][0]["message"]["content"].as_str() {
-        return Some(content.to_string());
-    }
-    if let Some(arr) = parsed["choices"][0]["message"]["content"].as_array() {
-        let mut out = String::new();
-        for part in arr {
-            if let Some(text) = part["text"].as_str() {
-                out.push_str(text);
-            }
-        }
-        if !out.is_empty() {
-            return Some(out);
-        }
-    }
-    None
+/// Collects the text parts of a content array; other part types are ignored.
+fn join_text_parts(parts: &serde_json::Value) -> String {
+    parts
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect()
 }
 
-async fn call_openai_compatible(
+fn openai_compatible_body(
+    model: &str,
+    stream: bool,
+    system_prompt: &str,
+    user_text: &str,
+    images: &[(&str, &str)],
+) -> serde_json::Value {
+    // Text-only requests keep the plain string form because some local servers
+    // reject content arrays.
+    let content = if images.is_empty() {
+        serde_json::json!(user_text)
+    } else {
+        let mut parts = vec![serde_json::json!({ "type": "text", "text": user_text })];
+        parts.extend(images.iter().map(|(image_base64, image_mime_type)| {
+            serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:{image_mime_type};base64,{image_base64}") }
+            })
+        }));
+        serde_json::Value::Array(parts)
+    };
+    serde_json::json!({
+        "model": model,
+        "stream": stream,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": content },
+        ]
+    })
+}
+
+async fn send_openai_compatible(
     provider: &LlmProvider,
     base_url: &str,
     api_key: &str,
-    model: &str,
-    system_prompt: &str,
-    user_message: &str,
-) -> Result<String, String> {
-    let body = serde_json::json!({
-        "model": model,
-        "stream": false,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_message },
-        ]
-    });
-
-    let resp = with_openai_compatible_timeout(
-        with_provider_headers(
-            with_provider_bearer_auth(HTTP_CLIENT.post(base_url), provider, api_key),
-            provider,
-        )
-        .header("Content-Type", "application/json")
-        .json(&body),
+    body: &serde_json::Value,
+) -> Result<reqwest::Response, String> {
+    with_provider_headers(
+        with_provider_bearer_auth(HTTP_CLIENT.post(base_url), provider, api_key),
         provider,
     )
+    .json(body)
     .send()
     .await
-    .map_err(|e| format_openai_compatible_transport_error(provider, base_url, &e))?;
+    .map_err(|e| format_openai_compatible_transport_error(provider, base_url, &e))
+}
 
+fn ollama_body(
+    model: &str,
+    stream: bool,
+    system_prompt: &str,
+    user_text: &str,
+    images: &[(&str, &str)],
+) -> serde_json::Value {
+    let mut user = serde_json::json!({ "role": "user", "content": user_text });
+    if !images.is_empty() {
+        user["images"] = images
+            .iter()
+            .map(|(image_base64, _)| *image_base64)
+            .collect();
+    }
+    serde_json::json!({
+        "model": model,
+        "stream": stream,
+        "messages": [{ "role": "system", "content": system_prompt }, user]
+    })
+}
+
+async fn send_ollama(body: &serde_json::Value) -> Result<reqwest::Response, String> {
+    HTTP_CLIENT
+        .post("http://127.0.0.1:11434/api/chat")
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| format!("Ollama request failed: {e}"))
+}
+
+async fn send_gemini(
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_text: &str,
+    images: &[(&str, &str)],
+) -> Result<reqwest::Response, String> {
+    let mut parts = vec![serde_json::json!({ "text": user_text })];
+    parts.extend(images.iter().map(|(image_base64, image_mime_type)| {
+        serde_json::json!({
+            "inline_data": { "mime_type": image_mime_type, "data": image_base64 }
+        })
+    }));
+    HTTP_CLIENT
+        .post(format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        ))
+        .header("x-goog-api-key", api_key)
+        .json(&serde_json::json!({
+            "system_instruction": { "parts": [{ "text": system_prompt }] },
+            "contents": [{ "parts": parts }],
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Gemini request failed: {e}"))
+}
+
+async fn send_claude(
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_text: &str,
+    images: &[(&str, &str)],
+) -> Result<reqwest::Response, String> {
+    let mut content: Vec<_> = images
+        .iter()
+        .map(|(image_base64, image_mime_type)| {
+            serde_json::json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": image_mime_type, "data": image_base64 }
+            })
+        })
+        .collect();
+    content.push(serde_json::json!({ "type": "text", "text": user_text }));
+    HTTP_CLIENT
+        .post("https://api.anthropic.com/v1/messages")
+        .header("x-api-key", api_key)
+        .header("anthropic-version", "2023-06-01")
+        .json(&serde_json::json!({
+            "model": model,
+            "max_tokens": CLAUDE_MAX_OUTPUT_TOKENS,
+            "system": system_prompt,
+            "messages": [{ "role": "user", "content": content }],
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Claude request failed: {e}"))
+}
+
+/// Turns a non-success status into an error that includes the provider's message.
+async fn ensure_success(
+    resp: reqwest::Response,
+    provider: &LlmProvider,
+) -> Result<reqwest::Response, String> {
     let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let provider_name = provider_display_name(provider);
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("LLM API read failed: {e}"))?;
-    if !status.is_success() {
-        return Err(format!("LLM API error ({status}): {body}"));
+        .map_err(|e| format!("{provider_name} response read failed: {e}"))?;
+    Err(format!("{provider_name} API error ({status}): {body}"))
+}
+
+/// Reads the answer text and whether it stopped at the output limit.
+fn parse_reply(provider: &LlmProvider, body: &str) -> Result<LlmReply, String> {
+    let provider_name = provider_display_name(provider);
+    let parsed: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| format!("{provider_name} response parse failed: {e}"))?;
+    let (text, truncated) = match provider {
+        LlmProvider::Gemini => {
+            let candidate = &parsed["candidates"][0];
+            (
+                join_text_parts(&candidate["content"]["parts"]),
+                candidate["finishReason"] == "MAX_TOKENS",
+            )
+        }
+        LlmProvider::Claude => (
+            join_text_parts(&parsed["content"]),
+            parsed["stop_reason"] == "max_tokens",
+        ),
+        LlmProvider::Ollama => (
+            parsed["message"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            parsed["done_reason"] == "length",
+        ),
+        _ => {
+            let choice = &parsed["choices"][0];
+            let content = &choice["message"]["content"];
+            (
+                content
+                    .as_str()
+                    .map_or_else(|| join_text_parts(content), str::to_string),
+                choice["finish_reason"] == "length",
+            )
+        }
+    };
+    if text.is_empty() {
+        return Err(format!("Unexpected {provider_name} response: {body}"));
     }
-    let parsed: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("LLM API parse failed: {e}"))?;
-    extract_openai_text(&parsed).ok_or_else(|| format!("Unexpected LLM response: {body}"))
+    Ok(LlmReply { text, truncated })
 }
 
 fn emit_token_chunk(
@@ -790,6 +918,8 @@ fn emit_token_chunk(
 #[derive(Debug, PartialEq, Eq)]
 enum StreamControl {
     Continue,
+    /// The answer reached the output limit. More records may still follow.
+    Truncated,
     Done,
 }
 
@@ -839,7 +969,11 @@ fn handle_openai_stream_data(
             return Err(LLM_REQUEST_CANCELLED.to_string());
         }
     }
-    Ok(StreamControl::Continue)
+    Ok(if parsed["choices"][0]["finish_reason"] == "length" {
+        StreamControl::Truncated
+    } else {
+        StreamControl::Continue
+    })
 }
 
 fn handle_ollama_stream_data(
@@ -855,7 +989,9 @@ fn handle_ollama_stream_data(
             return Err(LLM_REQUEST_CANCELLED.to_string());
         }
     }
-    Ok(if parsed["done"].as_bool() == Some(true) {
+    Ok(if parsed["done_reason"] == "length" {
+        StreamControl::Truncated
+    } else if parsed["done"].as_bool() == Some(true) {
         StreamControl::Done
     } else {
         StreamControl::Continue
@@ -888,70 +1024,43 @@ fn take_remaining_stream_line(pending: &mut Vec<u8>) -> Result<Option<String>, S
     Ok(Some(line.trim().to_string()))
 }
 
-async fn call_openai_compatible_streaming(
+/// Streams an OpenAI-compatible (`data:` prefixed) or Ollama (bare NDJSON) response.
+async fn read_token_stream(
     provider: &LlmProvider,
-    base_url: &str,
-    api_key: &str,
-    model: &str,
-    system_prompt: &str,
-    user_message: &str,
+    resp: reqwest::Response,
     app: &tauri::AppHandle,
     request_id: Option<&str>,
     cancellation: Option<&LlmRequestCancellation>,
-) -> Result<String, String> {
-    if request_is_cancelled(cancellation) {
-        return Err(LLM_REQUEST_CANCELLED.to_string());
-    }
-    let body = serde_json::json!({
-        "model": model,
-        "stream": true,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_message },
-        ]
-    });
-
-    let resp = with_openai_compatible_timeout(
-        with_provider_headers(
-            with_provider_bearer_auth(HTTP_CLIENT.post(base_url), provider, api_key),
-            provider,
-        )
-        .header("Content-Type", "application/json")
-        .json(&body),
-        provider,
-    )
-    .send()
-    .await
-    .map_err(|e| format_openai_compatible_transport_error(provider, base_url, &e))?;
-
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| format!("LLM API read failed: {e}"))?;
-        return Err(format!("LLM API error ({status}): {body}"));
-    }
-
+) -> Result<LlmReply, String> {
+    let provider_name = provider_display_name(provider);
     let mut stream = resp.bytes_stream();
     let mut pending = Vec::new();
-    let mut full_output = String::new();
+    let mut reply = LlmReply {
+        text: String::new(),
+        truncated: false,
+    };
+    let mut handle_line = |line: &str| -> Result<StreamControl, String> {
+        let emit =
+            |token: &str| emit_token_chunk(app, &mut reply.text, token, request_id, cancellation);
+        let control = if *provider == LlmProvider::Ollama {
+            handle_ollama_stream_data(line, emit)?
+        } else if let Some(data) = line.strip_prefix("data:") {
+            handle_openai_stream_data(data.trim(), emit)?
+        } else {
+            StreamControl::Continue
+        };
+        reply.truncated |= control == StreamControl::Truncated;
+        Ok(control)
+    };
 
     'response: while let Some(item) = stream.next().await {
         if request_is_cancelled(cancellation) {
             return Err(LLM_REQUEST_CANCELLED.to_string());
         }
-        let bytes = item.map_err(|e| format!("LLM stream read failed: {e}"))?;
+        let bytes = item.map_err(|e| format!("{provider_name} stream read failed: {e}"))?;
         pending.extend_from_slice(&bytes);
         for line in take_complete_stream_lines(&mut pending)? {
-            if !line.starts_with("data:") {
-                continue;
-            }
-            let data = line["data:".len()..].trim();
-            let control = handle_openai_stream_data(data, |token| {
-                emit_token_chunk(app, &mut full_output, token, request_id, cancellation)
-            })?;
-            if control == StreamControl::Done {
+            if handle_line(&line)? == StreamControl::Done {
                 // Completion belongs to the protocol, not the TCP connection.
                 // Do not wait for EOF or consume records after the done marker.
                 pending.clear();
@@ -959,253 +1068,37 @@ async fn call_openai_compatible_streaming(
             }
         }
     }
-
     if let Some(line) = take_remaining_stream_line(&mut pending)? {
-        if line.starts_with("data:") {
-            let data = line["data:".len()..].trim();
-            handle_openai_stream_data(data, |token| {
-                emit_token_chunk(app, &mut full_output, token, request_id, cancellation)
-            })?;
-        }
+        handle_line(&line)?;
     }
 
     if request_is_cancelled(cancellation) {
         return Err(LLM_REQUEST_CANCELLED.to_string());
     }
-    if full_output.is_empty() {
-        return Err("LLM streamed empty response".to_string());
+    if reply.text.is_empty() {
+        return Err(format!("{provider_name} streamed an empty response"));
     }
-    Ok(full_output)
+    Ok(reply)
 }
 
-async fn call_gemini(
-    api_key: &str,
-    model: &str,
-    system_prompt: &str,
-    user_message: &str,
-) -> Result<String, String> {
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
-        model
-    );
-    let body = serde_json::json!({
-        "system_instruction": { "parts": [{ "text": system_prompt }] },
-        "contents": [{ "parts": [{ "text": user_message }] }],
-    });
-
-    let resp = HTTP_CLIENT
-        .post(url)
-        .header("x-goog-api-key", api_key)
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Gemini API request failed: {e}"))?;
-
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("Gemini API read failed: {e}"))?;
-    if !status.is_success() {
-        return Err(format!("Gemini API error ({status}): {body}"));
-    }
-
-    let parsed: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("Gemini API parse failed: {e}"))?;
-    let mut out = String::new();
-    if let Some(parts) = parsed["candidates"][0]["content"]["parts"].as_array() {
-        for part in parts {
-            if let Some(text) = part["text"].as_str() {
-                out.push_str(text);
-            }
-        }
-    }
-    if out.is_empty() {
-        return Err(format!("Unexpected Gemini response: {body}"));
-    }
-    Ok(out)
-}
-
-async fn call_claude(
-    api_key: &str,
-    model: &str,
-    system_prompt: &str,
-    user_message: &str,
-) -> Result<String, String> {
-    let body = serde_json::json!({
-        "model": model,
-        "max_tokens": 4096,
-        "system": system_prompt,
-        "messages": [{ "role": "user", "content": user_message }],
-    });
-
-    let resp = HTTP_CLIENT
-        .post("https://api.anthropic.com/v1/messages")
-        .header("x-api-key", api_key)
-        .header("anthropic-version", "2023-06-01")
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Claude API request failed: {e}"))?;
-
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("Claude API read failed: {e}"))?;
-    if !status.is_success() {
-        return Err(format!("Claude API error ({status}): {body}"));
-    }
-
-    let parsed: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("Claude API parse failed: {e}"))?;
-    let mut out = String::new();
-    if let Some(arr) = parsed["content"].as_array() {
-        for part in arr {
-            if part["type"].as_str() == Some("text") {
-                if let Some(text) = part["text"].as_str() {
-                    out.push_str(text);
-                }
-            }
-        }
-    }
-    if out.is_empty() {
-        return Err(format!("Unexpected Claude response: {body}"));
-    }
-    Ok(out)
-}
-
-async fn call_ollama(
-    model: &str,
-    system_prompt: &str,
-    user_message: &str,
-) -> Result<String, String> {
-    let body = serde_json::json!({
-        "model": model,
-        "stream": false,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_message }
-        ]
-    });
-
-    let resp = HTTP_CLIENT
-        .post("http://127.0.0.1:11434/api/chat")
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Ollama request failed: {e}"))?;
-
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("Ollama response read failed: {e}"))?;
-    if !status.is_success() {
-        return Err(format!("Ollama API error ({status}): {body}"));
-    }
-
-    let parsed: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("Ollama response parse failed: {e}"))?;
-    if let Some(text) = parsed["message"]["content"].as_str() {
-        if !text.is_empty() {
-            return Ok(text.to_string());
-        }
-    }
-    Err(format!("Unexpected Ollama response: {body}"))
-}
-
-async fn call_ollama_streaming(
-    model: &str,
-    system_prompt: &str,
-    user_message: &str,
-    app: &tauri::AppHandle,
-    request_id: Option<&str>,
-    cancellation: Option<&LlmRequestCancellation>,
-) -> Result<String, String> {
-    if request_is_cancelled(cancellation) {
-        return Err(LLM_REQUEST_CANCELLED.to_string());
-    }
-    let body = serde_json::json!({
-        "model": model,
-        "stream": true,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_message }
-        ]
-    });
-
-    let resp = HTTP_CLIENT
-        .post("http://127.0.0.1:11434/api/chat")
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Ollama request failed: {e}"))?;
-
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| format!("Ollama response read failed: {e}"))?;
-        return Err(format!("Ollama API error ({status}): {body}"));
-    }
-
-    let mut stream = resp.bytes_stream();
-    let mut pending = Vec::new();
-    let mut full_output = String::new();
-
-    'response: while let Some(item) = stream.next().await {
-        if request_is_cancelled(cancellation) {
-            return Err(LLM_REQUEST_CANCELLED.to_string());
-        }
-        let bytes = item.map_err(|e| format!("Ollama stream read failed: {e}"))?;
-        pending.extend_from_slice(&bytes);
-        for line in take_complete_stream_lines(&mut pending)? {
-            let control = handle_ollama_stream_data(&line, |token| {
-                emit_token_chunk(app, &mut full_output, token, request_id, cancellation)
-            })?;
-            if control == StreamControl::Done {
-                pending.clear();
-                break 'response;
-            }
-        }
-    }
-
-    if let Some(line) = take_remaining_stream_line(&mut pending)? {
-        handle_ollama_stream_data(&line, |token| {
-            emit_token_chunk(app, &mut full_output, token, request_id, cancellation)
-        })?;
-    }
-
-    if request_is_cancelled(cancellation) {
-        return Err(LLM_REQUEST_CANCELLED.to_string());
-    }
-    if full_output.is_empty() {
-        return Err("Unexpected Ollama streaming response: empty content".to_string());
-    }
-    Ok(full_output)
-}
-
-fn openai_compatible_url(provider: &LlmProvider) -> Option<&'static str> {
+fn openai_compatible_url(provider: &LlmProvider) -> Result<&'static str, String> {
     // Several providers expose an OpenAI-compatible chat surface, so keep the
     // transport code shared and only branch where the wire format differs.
     match provider {
-        LlmProvider::OpenAi => Some("https://api.openai.com/v1/chat/completions"),
-        LlmProvider::Grok => Some("https://api.x.ai/v1/chat/completions"),
-        LlmProvider::OpenRouter => Some("https://openrouter.ai/api/v1/chat/completions"),
+        LlmProvider::OpenAi => Ok("https://api.openai.com/v1/chat/completions"),
+        LlmProvider::Grok => Ok("https://api.x.ai/v1/chat/completions"),
+        LlmProvider::OpenRouter => Ok("https://openrouter.ai/api/v1/chat/completions"),
         LlmProvider::Qwen => {
-            Some("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions")
+            Ok("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions")
         }
-        LlmProvider::Doubao => Some("https://ark.cn-beijing.volces.com/api/v3/chat/completions"),
-        LlmProvider::Deepseek => Some("https://api.deepseek.com/v1/chat/completions"),
-        LlmProvider::LlamaCpp => Some("http://127.0.0.1:8080/v1/chat/completions"),
-        LlmProvider::LmStudio => Some("http://127.0.0.1:1234/v1/chat/completions"),
-        _ => None,
+        LlmProvider::Doubao => Ok("https://ark.cn-beijing.volces.com/api/v3/chat/completions"),
+        LlmProvider::Deepseek => Ok("https://api.deepseek.com/v1/chat/completions"),
+        LlmProvider::LlamaCpp => Ok("http://127.0.0.1:8080/v1/chat/completions"),
+        LlmProvider::LmStudio => Ok("http://127.0.0.1:1234/v1/chat/completions"),
+        _ => Err(format!(
+            "{} has no OpenAI-compatible endpoint.",
+            provider_display_name(provider)
+        )),
     }
 }
 
@@ -1250,13 +1143,6 @@ fn provider_display_name(provider: &LlmProvider) -> &'static str {
         LlmProvider::LlamaCpp => "llama.cpp",
         LlmProvider::LmStudio => "LM Studio",
     }
-}
-
-fn uses_runtime_model_catalog(provider: &LlmProvider) -> bool {
-    matches!(
-        provider,
-        LlmProvider::Ollama | LlmProvider::LlamaCpp | LlmProvider::LmStudio
-    )
 }
 
 fn normalize_runtime_model_catalog(models: Vec<String>) -> Vec<String> {
@@ -1373,7 +1259,7 @@ async fn resolve_request_model(
     provider: &LlmProvider,
 ) -> Result<String, String> {
     let chosen_model = resolve_model(model, provider);
-    if !uses_runtime_model_catalog(provider) {
+    if !provider.is_local() {
         return Ok(chosen_model);
     }
 
@@ -1402,80 +1288,186 @@ async fn resolve_request_model(
 async fn call_provider(
     api_key: &str,
     provider: &LlmProvider,
-    chosen_model: &str,
+    model: &str,
     system_prompt: &str,
-    user_message: &str,
-) -> Result<String, String> {
-    if let Some(url) = openai_compatible_url(provider) {
-        return call_openai_compatible(
-            provider,
-            url,
-            api_key,
-            chosen_model,
-            system_prompt,
-            user_message,
-        )
-        .await;
-    }
-    match provider {
-        LlmProvider::Gemini => {
-            call_gemini(api_key, chosen_model, system_prompt, user_message).await
+    user_text: &str,
+    images: &[(&str, &str)],
+) -> Result<LlmReply, String> {
+    let resp = match provider {
+        LlmProvider::Gemini => send_gemini(api_key, model, system_prompt, user_text, images).await,
+        LlmProvider::Claude => send_claude(api_key, model, system_prompt, user_text, images).await,
+        LlmProvider::Ollama => {
+            send_ollama(&ollama_body(model, false, system_prompt, user_text, images)).await
         }
-        LlmProvider::Claude => {
-            call_claude(api_key, chosen_model, system_prompt, user_message).await
+        _ => {
+            let url = openai_compatible_url(provider)?;
+            let body = openai_compatible_body(model, false, system_prompt, user_text, images);
+            send_openai_compatible(provider, url, api_key, &body).await
         }
-        LlmProvider::Ollama => call_ollama(chosen_model, system_prompt, user_message).await,
-        _ => unreachable!(),
-    }
+    }?;
+    let body = ensure_success(resp, provider)
+        .await?
+        .text()
+        .await
+        .map_err(|e| {
+            format!(
+                "{} response read failed: {e}",
+                provider_display_name(provider)
+            )
+        })?;
+    parse_reply(provider, &body)
 }
 
 async fn call_provider_preview_stream(
     api_key: &str,
     provider: &LlmProvider,
-    chosen_model: &str,
+    model: &str,
     system_prompt: &str,
-    user_message: &str,
+    user_text: &str,
     app: &tauri::AppHandle,
     request_id: Option<&str>,
     cancellation: Option<&LlmRequestCancellation>,
-) -> Result<String, String> {
-    if let Some(url) = openai_compatible_url(provider) {
-        return call_openai_compatible_streaming(
-            provider,
-            url,
-            api_key,
-            chosen_model,
-            system_prompt,
-            user_message,
-            app,
-            request_id,
-            cancellation,
-        )
-        .await;
-    }
-    match provider {
+) -> Result<LlmReply, String> {
+    let resp = match provider {
+        LlmProvider::Gemini | LlmProvider::Claude => {
+            // These providers are called without streaming, so preview mode emits
+            // synthetic chunks from the completed response.
+            let reply =
+                call_provider(api_key, provider, model, system_prompt, user_text, &[]).await?;
+            emit_output_stream(app, &reply.text, request_id, cancellation).await;
+            return Ok(reply);
+        }
         LlmProvider::Ollama => {
-            call_ollama_streaming(
-                chosen_model,
-                system_prompt,
-                user_message,
-                app,
-                request_id,
-                cancellation,
-            )
-            .await
+            send_ollama(&ollama_body(model, true, system_prompt, user_text, &[])).await
         }
         _ => {
-            // Providers without a streaming API still flow through preview mode by
-            // emitting synthetic chunks from the completed response.
-            let full_output =
-                call_provider(api_key, provider, chosen_model, system_prompt, user_message).await?;
-            if !full_output.is_empty() {
-                emit_output_stream(app, &full_output, request_id, cancellation).await;
+            let url = openai_compatible_url(provider)?;
+            let body = openai_compatible_body(model, true, system_prompt, user_text, &[]);
+            send_openai_compatible(provider, url, api_key, &body).await
+        }
+    }?;
+    let resp = ensure_success(resp, provider).await?;
+    read_token_stream(provider, resp, app, request_id, cancellation).await
+}
+
+/// Unwraps a provider call. `Ok(None)` means the request was cancelled and must stay silent.
+fn take_reply(
+    app: &tauri::AppHandle,
+    result: Option<Result<LlmReply, String>>,
+    request_id: Option<&str>,
+    cancellation: Option<&LlmRequestCancellation>,
+) -> Result<Option<LlmReply>, String> {
+    match result {
+        Some(Ok(reply)) => Ok(Some(reply)),
+        Some(Err(error)) if error != LLM_REQUEST_CANCELLED => {
+            report_llm_error(app, error, request_id, cancellation).map(|()| None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Emits `llm://error` and returns the message, or `Ok` when the request was cancelled.
+fn report_llm_error(
+    app: &tauri::AppHandle,
+    message: String,
+    request_id: Option<&str>,
+    cancellation: Option<&LlmRequestCancellation>,
+) -> Result<(), String> {
+    let reported = perform_if_request_active(cancellation, || {
+        let _ = app.emit(
+            "llm://error",
+            LlmError {
+                message: message.clone(),
+                request_id: request_id.map(str::to_string),
+            },
+        );
+    });
+    match reported {
+        Some(()) => Err(message),
+        None => Ok(()),
+    }
+}
+
+/// Publishes a finished reply: preview tokens, conversation history, the final result event,
+/// and direct injection. The result event goes out before the injection so a failed paste
+/// never loses the answer.
+async fn deliver_reply(
+    app: &tauri::AppHandle,
+    reply: LlmReply,
+    user_turn: String,
+    output_mode: OutputMode,
+    stream_output: bool,
+    already_streamed: bool,
+    request_id: Option<&str>,
+    cancellation: Option<&LlmRequestCancellation>,
+) -> Result<(), String> {
+    let LlmReply { text, truncated } = reply;
+    let request_id_payload = request_id.map(str::to_string);
+
+    if output_mode == OutputMode::PreviewStream {
+        if stream_output && !already_streamed {
+            emit_output_stream(app, &text, request_id, cancellation).await;
+        }
+        let published = perform_if_request_active(cancellation, || {
+            if !stream_output {
+                let _ = app.emit(
+                    "llm://token",
+                    LlmToken {
+                        text: text.clone(),
+                        request_id: request_id_payload.clone(),
+                    },
+                );
             }
-            Ok(full_output)
+            remember_conversation_turn(user_turn, text.clone());
+        });
+        if published.is_none() {
+            return Ok(());
         }
     }
+
+    let published = perform_if_request_active(cancellation, || {
+        let _ = app.emit(
+            "llm://result",
+            LlmResult {
+                text: text.clone(),
+                output_mode: output_mode.clone(),
+                truncated,
+                request_id: request_id_payload.clone(),
+            },
+        );
+    });
+    if published.is_none() {
+        return Ok(());
+    }
+
+    if output_mode == OutputMode::DirectInject {
+        if truncated {
+            return report_llm_error(app, TRUNCATED_REPLY.to_string(), request_id, cancellation);
+        }
+        let injected = perform_if_request_active(cancellation, || {
+            let session_id = focus_session_for_direct_injection(request_id)?;
+            crate::injection::inject_text_with_undo_for_session(&text, true, session_id)
+                .map_err(|error| error.to_string())
+        });
+        match injected {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                let message = format!("Injection failed: {error}");
+                return report_llm_error(app, message, request_id, cancellation);
+            }
+            None => return Ok(()),
+        }
+    }
+
+    perform_if_request_active(cancellation, || {
+        let _ = app.emit(
+            "llm://done",
+            LlmDone {
+                request_id: request_id_payload,
+            },
+        );
+    });
+    Ok(())
 }
 
 pub async fn call_llm(
@@ -1501,9 +1493,6 @@ pub async fn call_llm(
         return Ok(());
     }
 
-    let resolved_prompt_mode =
-        PromptMode::from_input(prompt_mode.as_deref(), !selected_text.is_empty());
-    let should_force_math_normalization = should_enforce_math_output(resolved_prompt_mode);
     let (system_prompt, user_message) = build_prompt(
         selected_text,
         instruction,
@@ -1546,13 +1535,8 @@ pub async fn call_llm(
         user_message.clone()
     };
 
-    let used_native_streaming = output_mode == OutputMode::PreviewStream
-        && stream_output
-        && !should_force_math_normalization;
-
-    // If the response must be post-processed for math formatting, wait for the full
-    // text first; otherwise streamed partials could expose unnormalized equations.
-    let raw_output = if used_native_streaming {
+    let use_token_stream = output_mode == OutputMode::PreviewStream && stream_output;
+    let result = if use_token_stream {
         await_with_request_cancellation(
             cancellation,
             call_provider_preview_stream(
@@ -1576,148 +1560,25 @@ pub async fn call_llm(
                 &chosen_model,
                 &system_prompt,
                 &effective_user_message,
+                &[],
             ),
         )
         .await
     };
-    let raw_output = match raw_output {
-        Some(Ok(output)) => output,
-        Some(Err(error)) => {
-            if error == LLM_REQUEST_CANCELLED || request_is_cancelled(cancellation) {
-                return Ok(());
-            }
-            if perform_if_request_active(cancellation, || {
-                let _ = app.emit(
-                    "llm://error",
-                    LlmError {
-                        message: error.clone(),
-                        request_id: request_id.clone(),
-                    },
-                );
-            })
-            .is_none()
-            {
-                return Ok(());
-            }
-            return Err(error);
-        }
-        None => return Ok(()),
+    let Some(reply) = take_reply(&app, result, request_id.as_deref(), cancellation)? else {
+        return Ok(());
     };
-    if request_is_cancelled(cancellation) {
-        return Ok(());
-    }
-
-    let full_output = normalize_math_output_if_needed(&raw_output, resolved_prompt_mode);
-    if request_is_cancelled(cancellation) {
-        return Ok(());
-    }
-
-    if output_mode == OutputMode::PreviewStream && !full_output.is_empty() {
-        if stream_output {
-            if !used_native_streaming {
-                emit_output_stream(&app, &full_output, request_id.as_deref(), cancellation).await;
-            }
-        } else if perform_if_request_active(cancellation, || {
-            let _ = app.emit(
-                "llm://token",
-                LlmToken {
-                    text: full_output.clone(),
-                    request_id: request_id.clone(),
-                },
-            );
-        })
-        .is_none()
-        {
-            return Ok(());
-        }
-    }
-    if request_is_cancelled(cancellation) {
-        return Ok(());
-    }
-
-    // Save to conversation history in PreviewStream mode for multi-turn support.
-    if output_mode == OutputMode::PreviewStream && !full_output.is_empty() {
-        if perform_if_request_active(cancellation, || {
-            let mut guard = CONVERSATION_HISTORY.lock().unwrap();
-            guard.push(ConversationMessage {
-                role: "user".to_string(),
-                content: user_message,
-            });
-            guard.push(ConversationMessage {
-                role: "assistant".to_string(),
-                content: full_output.clone(),
-            });
-            // Keep at most 10 turns (20 messages)
-            const MAX_MSGS: usize = 20;
-            if guard.len() > MAX_MSGS {
-                let drain_count = guard.len() - MAX_MSGS;
-                guard.drain(..drain_count);
-            }
-        })
-        .is_none()
-        {
-            return Ok(());
-        }
-    }
-
-    if output_mode == OutputMode::DirectInject && !full_output.is_empty() {
-        let injection_result = perform_if_request_active(cancellation, || {
-            let session_id = focus_session_for_direct_injection(request_id.as_deref())?;
-            crate::injection::inject_text_with_undo_for_session(&full_output, true, session_id)
-                .map_err(|error| error.to_string())
-        });
-        let Some(injection_result) = injection_result else {
-            return Ok(());
-        };
-        if let Err(error) = injection_result {
-            let message = format!("Injection failed: {error}");
-            if perform_if_request_active(cancellation, || {
-                let _ = app.emit(
-                    "llm://error",
-                    LlmError {
-                        message: message.clone(),
-                        request_id: request_id.clone(),
-                    },
-                );
-            })
-            .is_none()
-            {
-                return Ok(());
-            }
-            return Err(message);
-        }
-    }
-
-    if !full_output.is_empty()
-        && perform_if_request_active(cancellation, || {
-            let _ = app.emit(
-                "llm://result",
-                LlmResult {
-                    text: full_output.clone(),
-                    output_mode: output_mode.clone(),
-                    request_id: request_id.clone(),
-                },
-            );
-        })
-        .is_none()
-    {
-        return Ok(());
-    }
-
-    if perform_if_request_active(cancellation, || {
-        let _ = app.emit(
-            "llm://done",
-            LlmDone {
-                request_id: request_id.clone(),
-            },
-        );
-    })
-    .is_none()
-    {
-        return Ok(());
-    }
-
-    Ok(())
+    deliver_reply(
+        &app,
+        reply,
+        user_message,
+        output_mode,
+        stream_output,
+        use_token_stream,
+        request_id.as_deref(),
+        cancellation,
+    )
+    .await
 }
 
 pub async fn call_llm_text(
@@ -1730,8 +1591,6 @@ pub async fn call_llm_text(
     prompt_mode: Option<String>,
     prompt_override: Option<String>,
 ) -> Result<String, String> {
-    let resolved_prompt_mode =
-        PromptMode::from_input(prompt_mode.as_deref(), !selected_text.is_empty());
     let (system_prompt, user_message) = build_prompt(
         selected_text,
         instruction,
@@ -1740,18 +1599,16 @@ pub async fn call_llm_text(
         prompt_override.as_deref(),
     );
     let chosen_model = resolve_request_model(api_key, model, &provider).await?;
-    let raw_output = call_provider(
+    call_provider(
         api_key,
         &provider,
         &chosen_model,
         &system_prompt,
         &user_message,
+        &[],
     )
-    .await?;
-    Ok(normalize_math_output_if_needed(
-        &raw_output,
-        resolved_prompt_mode,
-    ))
+    .await?
+    .into_complete_text()
 }
 
 pub async fn call_custom_prompt_text(
@@ -1768,282 +1625,13 @@ pub async fn call_custom_prompt_text(
         &chosen_model,
         system_prompt,
         user_message,
+        &[],
     )
-    .await
+    .await?
+    .into_complete_text()
 }
 
 // ── Multimodal (image + text) support ───────────────────────────────────
-
-async fn call_openai_compatible_with_images(
-    provider: &LlmProvider,
-    base_url: &str,
-    api_key: &str,
-    model: &str,
-    system_prompt: &str,
-    user_text: &str,
-    images: &[(&str, &str)],
-) -> Result<String, String> {
-    let mut content = vec![serde_json::json!({ "type": "text", "text": user_text })];
-    for (image_base64, image_mime_type) in images {
-        content.push(serde_json::json!({
-            "type": "image_url",
-            "image_url": { "url": format!("data:{image_mime_type};base64,{image_base64}") }
-        }));
-    }
-    let body = serde_json::json!({
-        "model": model,
-        "stream": false,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": content }
-        ]
-    });
-
-    let resp = with_openai_compatible_timeout(
-        with_provider_headers(
-            with_provider_bearer_auth(HTTP_CLIENT.post(base_url), provider, api_key),
-            provider,
-        )
-        .header("Content-Type", "application/json")
-        .json(&body),
-        provider,
-    )
-    .send()
-    .await
-    .map_err(|e| format_openai_compatible_transport_error(provider, base_url, &e))?;
-
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("LLM API read failed: {e}"))?;
-    if !status.is_success() {
-        return Err(format!("LLM API error ({status}): {body}"));
-    }
-    let parsed: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("Parse failed: {e}"))?;
-    extract_openai_text(&parsed).ok_or_else(|| format!("Unexpected response: {body}"))
-}
-
-async fn call_gemini_with_images(
-    api_key: &str,
-    model: &str,
-    system_prompt: &str,
-    user_text: &str,
-    images: &[(&str, &str)],
-) -> Result<String, String> {
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
-        model
-    );
-    let mut parts = vec![serde_json::json!({ "text": user_text })];
-    for (image_base64, image_mime_type) in images {
-        parts.push(serde_json::json!({
-            "inline_data": { "mime_type": image_mime_type, "data": image_base64 }
-        }));
-    }
-    let body = serde_json::json!({
-        "system_instruction": { "parts": [{ "text": system_prompt }] },
-        "contents": [{ "parts": parts }],
-    });
-
-    let resp = HTTP_CLIENT
-        .post(url)
-        .header("x-goog-api-key", api_key)
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Gemini API request failed: {e}"))?;
-
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("Gemini read failed: {e}"))?;
-    if !status.is_success() {
-        return Err(format!("Gemini API error ({status}): {body}"));
-    }
-    let parsed: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("Parse failed: {e}"))?;
-    let mut out = String::new();
-    if let Some(parts) = parsed["candidates"][0]["content"]["parts"].as_array() {
-        for part in parts {
-            if let Some(text) = part["text"].as_str() {
-                out.push_str(text);
-            }
-        }
-    }
-    if out.is_empty() {
-        return Err(format!("Unexpected Gemini response: {body}"));
-    }
-    Ok(out)
-}
-
-async fn call_claude_with_images(
-    api_key: &str,
-    model: &str,
-    system_prompt: &str,
-    user_text: &str,
-    images: &[(&str, &str)],
-) -> Result<String, String> {
-    let mut content = Vec::with_capacity(images.len() + 1);
-    for (image_base64, image_mime_type) in images {
-        content.push(serde_json::json!({
-            "type": "image",
-            "source": { "type": "base64", "media_type": image_mime_type, "data": image_base64 }
-        }));
-    }
-    content.push(serde_json::json!({ "type": "text", "text": user_text }));
-    let body = serde_json::json!({
-        "model": model,
-        "max_tokens": 4096,
-        "system": system_prompt,
-        "messages": [{ "role": "user", "content": content }],
-    });
-
-    let resp = HTTP_CLIENT
-        .post("https://api.anthropic.com/v1/messages")
-        .header("x-api-key", api_key)
-        .header("anthropic-version", "2023-06-01")
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Claude API request failed: {e}"))?;
-
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("Claude read failed: {e}"))?;
-    if !status.is_success() {
-        return Err(format!("Claude API error ({status}): {body}"));
-    }
-    let parsed: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("Parse failed: {e}"))?;
-    let mut out = String::new();
-    if let Some(arr) = parsed["content"].as_array() {
-        for part in arr {
-            if part["type"].as_str() == Some("text") {
-                if let Some(text) = part["text"].as_str() {
-                    out.push_str(text);
-                }
-            }
-        }
-    }
-    if out.is_empty() {
-        return Err(format!("Unexpected Claude response: {body}"));
-    }
-    Ok(out)
-}
-
-async fn call_ollama_with_images(
-    model: &str,
-    system_prompt: &str,
-    user_text: &str,
-    images: &[(&str, &str)],
-) -> Result<String, String> {
-    let body = serde_json::json!({
-        "model": model,
-        "stream": false,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_text, "images": images.iter().map(|(image_base64, _)| *image_base64).collect::<Vec<_>>() }
-        ]
-    });
-
-    let resp = HTTP_CLIENT
-        .post("http://127.0.0.1:11434/api/chat")
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Ollama request failed: {e}"))?;
-
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("Ollama read failed: {e}"))?;
-    if !status.is_success() {
-        return Err(format!("Ollama API error ({status}): {body}"));
-    }
-    let parsed: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("Parse failed: {e}"))?;
-    if let Some(text) = parsed["message"]["content"].as_str() {
-        if !text.is_empty() {
-            return Ok(text.to_string());
-        }
-    }
-    Err(format!("Unexpected Ollama response: {body}"))
-}
-
-async fn call_provider_with_images(
-    api_key: &str,
-    provider: &LlmProvider,
-    chosen_model: &str,
-    system_prompt: &str,
-    user_text: &str,
-    images: &[(&str, &str)],
-) -> Result<String, String> {
-    if let Some(url) = openai_compatible_url(provider) {
-        return call_openai_compatible_with_images(
-            provider,
-            url,
-            api_key,
-            chosen_model,
-            system_prompt,
-            user_text,
-            images,
-        )
-        .await;
-    }
-    match provider {
-        LlmProvider::Gemini => {
-            call_gemini_with_images(api_key, chosen_model, system_prompt, user_text, images).await
-        }
-        LlmProvider::Claude => {
-            call_claude_with_images(api_key, chosen_model, system_prompt, user_text, images).await
-        }
-        LlmProvider::Ollama => {
-            call_ollama_with_images(chosen_model, system_prompt, user_text, images).await
-        }
-        _ => unreachable!(),
-    }
-}
-
-pub async fn call_llm_with_image(
-    api_key: &str,
-    image_base64: &str,
-    image_mime_type: &str,
-    instruction: &str,
-    output_mode: OutputMode,
-    stream_output: bool,
-    provider: LlmProvider,
-    model: &str,
-    preferred_language: Option<String>,
-    prompt_mode: Option<String>,
-    prompt_override: Option<String>,
-    request_id: Option<String>,
-    app: tauri::AppHandle,
-) -> Result<(), String> {
-    call_llm_with_images(
-        api_key,
-        &[(image_base64, image_mime_type)],
-        instruction,
-        output_mode,
-        stream_output,
-        provider,
-        model,
-        preferred_language,
-        prompt_mode,
-        prompt_override,
-        request_id,
-        app,
-    )
-    .await
-}
 
 pub async fn call_llm_with_images(
     api_key: &str,
@@ -2109,11 +1697,9 @@ pub async fn call_llm_with_images(
         return Ok(());
     }
 
-    // Multimodal requests currently normalize after the provider returns, so all
-    // image answers stream from the finalized text rather than provider-native chunks.
-    let raw_output = await_with_request_cancellation(
+    let result = await_with_request_cancellation(
         cancellation,
-        call_provider_with_images(
+        call_provider(
             api_key,
             &provider,
             &chosen_model,
@@ -2123,143 +1709,20 @@ pub async fn call_llm_with_images(
         ),
     )
     .await;
-    let raw_output = match raw_output {
-        Some(Ok(output)) => output,
-        Some(Err(error)) => {
-            if request_is_cancelled(cancellation) {
-                return Ok(());
-            }
-            if perform_if_request_active(cancellation, || {
-                let _ = app.emit(
-                    "llm://error",
-                    LlmError {
-                        message: error.clone(),
-                        request_id: request_id.clone(),
-                    },
-                );
-            })
-            .is_none()
-            {
-                return Ok(());
-            }
-            return Err(error);
-        }
-        None => return Ok(()),
+    let Some(reply) = take_reply(&app, result, request_id.as_deref(), cancellation)? else {
+        return Ok(());
     };
-    if request_is_cancelled(cancellation) {
-        return Ok(());
-    }
-
-    let full_output = normalize_math_output_if_needed(&raw_output, mode);
-    if request_is_cancelled(cancellation) {
-        return Ok(());
-    }
-
-    // Image requests can also target DirectInject. Emit preview events only for
-    // preview sessions so direct-insert flows do not wake preview listeners.
-    if output_mode == OutputMode::PreviewStream && !full_output.is_empty() {
-        if stream_output {
-            emit_output_stream(&app, &full_output, request_id.as_deref(), cancellation).await;
-        } else if perform_if_request_active(cancellation, || {
-            let _ = app.emit(
-                "llm://token",
-                LlmToken {
-                    text: full_output.clone(),
-                    request_id: request_id.clone(),
-                },
-            );
-        })
-        .is_none()
-        {
-            return Ok(());
-        }
-    }
-    if request_is_cancelled(cancellation) {
-        return Ok(());
-    }
-
-    if output_mode == OutputMode::PreviewStream && !full_output.is_empty() {
-        if perform_if_request_active(cancellation, || {
-            let mut guard = CONVERSATION_HISTORY.lock().unwrap();
-            guard.push(ConversationMessage {
-                role: "user".to_string(),
-                content: format!("[{} image attachment(s)] {}", images.len(), instruction),
-            });
-            guard.push(ConversationMessage {
-                role: "assistant".to_string(),
-                content: full_output.clone(),
-            });
-            const MAX_MSGS: usize = 20;
-            if guard.len() > MAX_MSGS {
-                let drain_count = guard.len() - MAX_MSGS;
-                guard.drain(..drain_count);
-            }
-        })
-        .is_none()
-        {
-            return Ok(());
-        }
-    }
-
-    if output_mode == OutputMode::DirectInject && !full_output.is_empty() {
-        let injection_result = perform_if_request_active(cancellation, || {
-            let session_id = focus_session_for_direct_injection(request_id.as_deref())?;
-            crate::injection::inject_text_for_session(&full_output, session_id)
-                .map_err(|error| error.to_string())
-        });
-        let Some(injection_result) = injection_result else {
-            return Ok(());
-        };
-        if let Err(error) = injection_result {
-            let message = format!("Injection failed: {error}");
-            if perform_if_request_active(cancellation, || {
-                let _ = app.emit(
-                    "llm://error",
-                    LlmError {
-                        message: message.clone(),
-                        request_id: request_id.clone(),
-                    },
-                );
-            })
-            .is_none()
-            {
-                return Ok(());
-            }
-            return Err(message);
-        }
-    }
-
-    if !full_output.is_empty()
-        && perform_if_request_active(cancellation, || {
-            let _ = app.emit(
-                "llm://result",
-                LlmResult {
-                    text: full_output.clone(),
-                    output_mode: output_mode.clone(),
-                    request_id: request_id.clone(),
-                },
-            );
-        })
-        .is_none()
-    {
-        return Ok(());
-    }
-
-    if output_mode == OutputMode::PreviewStream
-        && perform_if_request_active(cancellation, || {
-            let _ = app.emit(
-                "llm://done",
-                LlmDone {
-                    request_id: request_id.clone(),
-                },
-            );
-        })
-        .is_none()
-    {
-        return Ok(());
-    }
-
-    Ok(())
+    deliver_reply(
+        &app,
+        reply,
+        format!("[{image_count} image attachment(s)] {instruction}"),
+        output_mode,
+        stream_output,
+        false,
+        request_id.as_deref(),
+        cancellation,
+    )
+    .await
 }
 
 // ── Conversation context (multi-turn) ───────────────────────────────────
@@ -2273,6 +1736,22 @@ pub struct ConversationMessage {
 
 static CONVERSATION_HISTORY: std::sync::Mutex<Vec<ConversationMessage>> =
     std::sync::Mutex::new(Vec::new());
+
+/// Keeps the last 10 turns for preview follow-ups.
+fn remember_conversation_turn(user: String, assistant: String) {
+    const MAX_MSGS: usize = 20;
+    let mut history = CONVERSATION_HISTORY.lock().unwrap();
+    history.push(ConversationMessage {
+        role: "user".to_string(),
+        content: user,
+    });
+    history.push(ConversationMessage {
+        role: "assistant".to_string(),
+        content: assistant,
+    });
+    let excess = history.len().saturating_sub(MAX_MSGS);
+    history.drain(..excess);
+}
 
 /// Clear conversation history (for new session).
 pub fn clear_conversation() {
@@ -2471,7 +1950,7 @@ mod tests {
     fn openrouter_uses_openai_compatible_endpoint_and_model_slug() {
         assert_eq!(
             openai_compatible_url(&LlmProvider::OpenRouter),
-            Some("https://openrouter.ai/api/v1/chat/completions")
+            Ok("https://openrouter.ai/api/v1/chat/completions")
         );
         assert_eq!(
             default_model(&LlmProvider::OpenRouter),
@@ -2489,21 +1968,15 @@ mod tests {
             resolve_model("gemini-1.5-flash", &LlmProvider::Gemini),
             "gemini-3.8-flash"
         );
-        assert_eq!(resolve_model("grok-2-latest", &LlmProvider::Grok), "grok-4.3");
-        assert_eq!(resolve_model("gpt-4o-mini", &LlmProvider::OpenAi), "gpt-4o-mini");
+        assert_eq!(
+            resolve_model("grok-2-latest", &LlmProvider::Grok),
+            "grok-4.3"
+        );
+        assert_eq!(
+            resolve_model("gpt-4o-mini", &LlmProvider::OpenAi),
+            "gpt-4o-mini"
+        );
         assert_eq!(resolve_model("", &LlmProvider::Claude), "claude-sonnet-5-5");
-    }
-
-    #[test]
-    fn local_openai_compatible_providers_use_extended_timeout() {
-        assert!(
-            openai_compatible_request_timeout(&LlmProvider::LmStudio)
-                > openai_compatible_request_timeout(&LlmProvider::OpenAi)
-        );
-        assert!(
-            openai_compatible_request_timeout(&LlmProvider::LlamaCpp)
-                > openai_compatible_request_timeout(&LlmProvider::OpenAi)
-        );
     }
 
     #[test]
@@ -2716,34 +2189,50 @@ mod tests {
     }
 
     #[test]
-    fn wraps_plain_equation_line_with_inline_latex() {
-        let input = "x^2 + y^2 = z^2";
-        let output = enforce_math_latex_delimiters(input);
-        assert_eq!(output, "$x^2 + y^2 = z^2$");
+    fn replies_cut_off_by_the_output_limit_are_marked() {
+        for (provider, complete, cut_off) in [
+            (
+                LlmProvider::OpenAi,
+                r#"{"choices":[{"message":{"content":"text"},"finish_reason":"stop"}]}"#,
+                r#"{"choices":[{"message":{"content":[{"text":"text"}]},"finish_reason":"length"}]}"#,
+            ),
+            (
+                LlmProvider::Claude,
+                r#"{"content":[{"type":"text","text":"text"}],"stop_reason":"end_turn"}"#,
+                r#"{"content":[{"type":"text","text":"text"}],"stop_reason":"max_tokens"}"#,
+            ),
+            (
+                LlmProvider::Gemini,
+                r#"{"candidates":[{"content":{"parts":[{"text":"text"}]},"finishReason":"STOP"}]}"#,
+                r#"{"candidates":[{"content":{"parts":[{"text":"text"}]},"finishReason":"MAX_TOKENS"}]}"#,
+            ),
+            (
+                LlmProvider::Ollama,
+                r#"{"message":{"content":"text"},"done_reason":"stop"}"#,
+                r#"{"message":{"content":"text"},"done_reason":"length"}"#,
+            ),
+        ] {
+            let reply = parse_reply(&provider, complete).unwrap();
+            assert_eq!(reply.into_complete_text().as_deref(), Ok("text"));
+
+            let reply = parse_reply(&provider, cut_off).unwrap();
+            assert_eq!((reply.text.as_str(), reply.truncated), ("text", true));
+            assert!(reply.into_complete_text().is_err());
+            assert!(parse_reply(&provider, "{}").is_err());
+        }
     }
 
     #[test]
-    fn preserves_existing_latex_equation() {
-        let input = "$$x^2 + y^2 = z^2$$";
-        let output = enforce_math_latex_delimiters(input);
-        assert_eq!(output, input);
-    }
-
-    #[test]
-    fn normalizes_wikipedia_displaystyle_block() {
-        let input =
-            "{\\displaystyle f(n)=\\Theta \\left(n^{\\log _{b}a}\\log ^{\\epsilon }n\\right)}";
-        let output = normalize_wikipedia_displaystyle_notation(input);
+    fn streams_report_the_output_limit() {
+        let openai = r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#;
+        let ollama = r#"{"message":{"content":""},"done":true,"done_reason":"length"}"#;
         assert_eq!(
-            output,
-            "$f(n)=\\Theta \\left(n^{\\log _{b}a}\\log ^{\\epsilon }n\\right)$"
+            handle_openai_stream_data(openai, |_| true),
+            Ok(StreamControl::Truncated)
         );
-    }
-
-    #[test]
-    fn normalizes_wikipedia_displaystyle_inline() {
-        let input = "主定理形式：{\\displaystyle f(n)=\\Theta(n)}。";
-        let output = normalize_wikipedia_displaystyle_notation(input);
-        assert_eq!(output, "主定理形式：$f(n)=\\Theta(n)$。");
+        assert_eq!(
+            handle_ollama_stream_data(ollama, |_| true),
+            Ok(StreamControl::Truncated)
+        );
     }
 }

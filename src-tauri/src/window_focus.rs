@@ -97,16 +97,6 @@ pub fn lock_foreground_window() -> FocusLock {
     lock
 }
 
-/// Returns the locked window handle for legacy callers.
-pub fn get_locked_hwnd() -> isize {
-    current_lock().hwnd
-}
-
-/// Returns the current focus-lock session id.
-pub fn get_locked_session_id() -> u64 {
-    current_lock().session_id
-}
-
 /// Associates an LLM/preview request with its original focus lock.
 ///
 /// A request must name an explicit session or inherit an already-bound source
@@ -152,7 +142,11 @@ pub fn bind_request_to_session(
         return Ok(());
     }
     if !requests.contains_key(request_id) && requests.len() >= MAX_REQUEST_LOCKS {
-        if let Some(oldest_key) = requests.keys().next().cloned() {
+        let oldest_key = requests
+            .iter()
+            .min_by_key(|(_, lock)| lock.session_id)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest_key) = oldest_key {
             requests.remove(&oldest_key);
         }
     }
@@ -170,6 +164,12 @@ fn request_lock(request_id: &str) -> Option<FocusLock> {
 /// Returns the focus session that was captured for a request.
 pub fn request_session_id(request_id: &str) -> Option<u64> {
     request_lock(request_id).map(|lock| lock.session_id)
+}
+
+/// Returns true while the request's target is still the active lock, so injecting or
+/// restoring focus for it can succeed.
+pub fn is_request_current(request_id: &str) -> bool {
+    request_lock(request_id).is_some_and(matches_current_lock)
 }
 
 /// Restore focus to the current lock, or to a matching explicit session.
@@ -208,11 +208,6 @@ pub fn restore_focus_for_request(request_id: &str) -> bool {
         return false;
     }
     restore_focus_for_session(Some(lock.session_id))
-}
-
-/// Legacy wrapper that restores the currently locked window.
-pub fn restore_focus() -> bool {
-    restore_focus_for_session(None)
 }
 
 /// Returns true when `hwnd` is currently foreground.
@@ -258,11 +253,6 @@ pub fn verify_focus_for_request(request_id: &str) -> bool {
         return false;
     };
     matches_current_lock(lock) && is_foreground_hwnd(lock.hwnd)
-}
-
-/// Legacy wrapper that checks the current lock.
-pub fn verify_focus_unchanged() -> bool {
-    verify_focus_for_session(None)
 }
 
 /// Returns foreground window title (best-effort), empty when unavailable.
@@ -314,6 +304,17 @@ mod tests {
         assert_eq!(expected, same);
         assert_ne!(expected, newer);
         assert_ne!(expected, other_window);
+    }
+
+    #[test]
+    fn a_newer_lock_makes_the_request_undeliverable() {
+        let lock = lock_foreground_window();
+        bind_request_to_session("superseded-test", Some(lock.session_id), None).unwrap();
+        assert!(is_request_current("superseded-test"));
+
+        lock_foreground_window();
+        assert!(!is_request_current("superseded-test"));
+        assert!(!is_request_current("never-bound-test"));
     }
 
     #[test]

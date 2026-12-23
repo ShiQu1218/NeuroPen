@@ -50,11 +50,6 @@ pub struct PickAttachmentsResult {
 }
 
 #[tauri::command]
-pub fn load_attachment(file_name: String, bytes: Vec<u8>) -> Result<LoadedAttachment, String> {
-    parse_attachment(file_name, bytes)
-}
-
-#[tauri::command]
 pub async fn pick_attachments() -> Result<PickAttachmentsResult, String> {
     let files = AsyncFileDialog::new()
         .add_filter(
@@ -83,11 +78,20 @@ pub async fn pick_attachments() -> Result<PickAttachmentsResult, String> {
             Err(_) => loaded_files.push((file_name, Vec::new())),
         }
     }
-    Ok(parse_attachment_batch(loaded_files))
+    run_blocking(move || Ok(parse_attachment_batch(loaded_files))).await
+}
+
+/// Reading and parsing (large PDFs, base64) can take seconds and must not block the UI thread.
+async fn run_blocking(
+    load: impl FnOnce() -> Result<PickAttachmentsResult, String> + Send + 'static,
+) -> Result<PickAttachmentsResult, String> {
+    tauri::async_runtime::spawn_blocking(load)
+        .await
+        .map_err(|error| format!("Failed to read the attachments: {error}"))?
 }
 
 #[tauri::command]
-pub fn load_attachments_from_paths(
+pub async fn load_attachments_from_paths(
     window: tauri::Window,
     paths: Vec<String>,
 ) -> Result<PickAttachmentsResult, String> {
@@ -100,6 +104,14 @@ pub fn load_attachments_from_paths(
         ));
     }
 
+    let window_label = window.label().to_string();
+    run_blocking(move || load_dropped_paths(&window_label, &paths)).await
+}
+
+fn load_dropped_paths(
+    window_label: &str,
+    paths: &[String],
+) -> Result<PickAttachmentsResult, String> {
     let mut loaded_files = Vec::with_capacity(paths.len());
     for path in paths {
         let normalized_path = path.trim();
@@ -107,7 +119,7 @@ pub fn load_attachments_from_paths(
             continue;
         }
         let path = Path::new(normalized_path);
-        let Some(canonical_path) = authorized_canonical_path(window.label(), path) else {
+        let Some(canonical_path) = authorized_canonical_path(window_label, path) else {
             return Err(
                 "Dropped file paths are no longer authorized. Drop the files again.".to_string(),
             );

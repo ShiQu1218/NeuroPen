@@ -11,13 +11,9 @@
 //! shortcut bug where `unregister()` / `unregister_all()` fail to fully
 //! remove handlers that were set via `on_shortcut()`.
 
+use crate::history::{atomic_write_file, recover_atomic_write};
 use std::sync::Mutex;
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, path::PathBuf};
 use tauri::{plugin::TauriPlugin, Emitter, Runtime};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
@@ -61,7 +57,7 @@ fn hotkey_file(file_name: &str) -> Option<PathBuf> {
 
 fn load_persisted_hotkey(file_name: &str) -> Option<String> {
     let path = hotkey_file(file_name)?;
-    if let Err(error) = recover_hotkey_backup(&path) {
+    if let Err(error) = recover_atomic_write(&path) {
         eprintln!("[hotkey] Failed to recover {file_name} persistence backup: {error}");
         return None;
     }
@@ -72,84 +68,8 @@ fn load_persisted_hotkey(file_name: &str) -> Option<String> {
 fn persist_hotkey(file_name: &str, hotkey_type: &str, hotkey: &str) -> Result<(), String> {
     let path = hotkey_file(file_name)
         .ok_or_else(|| format!("Cannot resolve {hotkey_type} hotkey path"))?;
-    atomic_write_hotkey(&path, hotkey)
+    atomic_write_file(&path, hotkey.as_bytes())
         .map_err(|e| format!("Failed to persist {hotkey_type} hotkey: {e}"))
-}
-
-/// Persist a hotkey without truncating the existing file first. Windows cannot
-/// rename over an existing file, so move the old value to a same-directory
-/// backup, install the synced temporary file, and restore the backup on error.
-fn atomic_write_hotkey(path: &Path, value: &str) -> Result<(), String> {
-    recover_hotkey_backup(path)?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let suffix = format!("{}.{}.{nonce}", std::process::id(), "tmp");
-    let temp_path = path.with_extension(&suffix);
-    let backup_path = hotkey_backup_path(path);
-
-    let write_result = (|| -> Result<(), String> {
-        let mut temp = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-            .map_err(|error| format!("cannot create temporary hotkey file: {error}"))?;
-        temp.write_all(value.as_bytes())
-            .map_err(|error| format!("cannot write temporary hotkey file: {error}"))?;
-        temp.sync_all()
-            .map_err(|error| format!("cannot sync temporary hotkey file: {error}"))?;
-        drop(temp);
-
-        let had_existing = path.exists();
-        if had_existing {
-            fs::rename(path, &backup_path)
-                .map_err(|error| format!("cannot preserve previous hotkey file: {error}"))?;
-        }
-
-        if let Err(error) = fs::rename(&temp_path, path) {
-            if had_existing {
-                if let Err(restore_error) = fs::rename(&backup_path, path) {
-                    return Err(format!(
-                        "cannot install temporary hotkey file: {error}; cannot restore previous hotkey file: {restore_error}"
-                    ));
-                }
-            }
-            return Err(format!("cannot install temporary hotkey file: {error}"));
-        }
-
-        if had_existing {
-            let _ = fs::remove_file(&backup_path);
-        }
-        Ok(())
-    })();
-
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temp_path);
-    }
-    write_result
-}
-
-fn hotkey_backup_path(path: &Path) -> PathBuf {
-    path.with_extension("bak")
-}
-
-/// Recover a previous value when the process stopped between moving live →
-/// backup and installing the new temporary file. If both files exist, the live
-/// value was installed successfully and the backup is only stale cleanup.
-fn recover_hotkey_backup(path: &Path) -> Result<(), String> {
-    let backup_path = hotkey_backup_path(path);
-    if !backup_path.exists() {
-        return Ok(());
-    }
-    if path.exists() {
-        fs::remove_file(&backup_path)
-            .map_err(|error| format!("cannot remove stale hotkey backup: {error}"))?;
-    } else {
-        fs::rename(&backup_path, path)
-            .map_err(|error| format!("cannot recover previous hotkey file: {error}"))?;
-    }
-    Ok(())
 }
 
 pub fn persist_trigger_hotkey(hotkey: &str) -> Result<(), String> {
@@ -556,28 +476,4 @@ pub fn parse_hotkey(hotkey: &str) -> Result<(Option<Modifiers>, Code), String> {
     };
 
     Ok((if has_mods { Some(modifiers) } else { None }, code))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recovers_backup_when_write_was_interrupted_after_moving_live_file() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("neuropen-hotkey-recovery-{nonce}"));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("trigger_hotkey");
-        let backup = hotkey_backup_path(&path);
-        fs::write(&backup, "Alt+Backquote").unwrap();
-
-        recover_hotkey_backup(&path).unwrap();
-
-        assert_eq!(fs::read_to_string(&path).unwrap(), "Alt+Backquote");
-        assert!(!backup.exists());
-        fs::remove_dir_all(dir).unwrap();
-    }
 }

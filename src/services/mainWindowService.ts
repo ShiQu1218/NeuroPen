@@ -1,16 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { LlmProvider } from "../store/useAppStore";
 import type {
   PreferenceFeedbackRating,
   PreferenceSummaryView,
 } from "../utils/preferenceLearning";
-
-let activeFocusSessionId: number | undefined;
-
-const captureFocusSession = async (command: "trigger_hotkey" | "lock_window") => {
-  const focus = await invoke<{ hwnd: number; sessionId: number }>(command);
-  activeFocusSessionId = focus.sessionId;
-  return focus;
-};
 
 export interface RegisteredHotkeys {
   triggerHotkey: string;
@@ -36,11 +29,6 @@ export interface ScreenshotRegion {
 export interface ScreenshotResponse {
   base64Png?: string;
   base64_png?: string;
-}
-
-export interface CursorPosition {
-  x: number;
-  y: number;
 }
 
 export interface RouteTranscriptResult {
@@ -163,12 +151,7 @@ export const mainWindowService = {
   setAudioDevice: (name: string) => invoke<void>("set_audio_device", { name }),
   stopRecording: (engine: string, modelPath: string, sttLanguage: string) =>
     invoke<void>("stop_recording", { engine, modelPath, sttLanguage }),
-  triggerHotkey: () => captureFocusSession("trigger_hotkey"),
-  lockWindow: () => captureFocusSession("lock_window"),
-  setActiveFocusSession: (sessionId?: number) => {
-    activeFocusSessionId = sessionId;
-  },
-  getActiveFocusSession: () => activeFocusSessionId,
+  lockWindow: () => invoke<{ hwnd: number; sessionId: number }>("lock_window"),
   hasSttApiKey: () => invoke<boolean>("has_stt_api_key"),
   startRecording: () => invoke<void>("start_recording"),
   cancelRecording: () => invoke<void>("cancel_recording"),
@@ -176,7 +159,7 @@ export const mainWindowService = {
   cancelLlmRequest: (requestId: string) =>
     invoke<boolean>("cancel_llm_request", { requestId }),
   getSelection: () => invoke<SelectionState>("get_selection"),
-  hasLlmApiKey: () => invoke<boolean>("has_api_key"),
+  hasLlmApiKey: (provider: LlmProvider) => invoke<boolean>("has_api_key", { provider }),
   takeScreenshotRegion: (region: ScreenshotRegion) =>
     invoke<ScreenshotResponse>("take_screenshot_region", region),
   routeTranscript: (transcript: string, selectedText: string | null, wakeWord: string, incognito: boolean) =>
@@ -187,9 +170,6 @@ export const mainWindowService = {
       incognito,
     }),
   getForegroundWindowTitle: () => invoke<string>("get_foreground_window_title"),
-  getCursorPosition: () => invoke<CursorPosition>("get_cursor_position"),
-  loadAttachment: (fileName: string, bytes: number[]) =>
-    invoke<LoadedAttachment>("load_attachment", { fileName, bytes }),
   loadAttachmentsFromPaths: (paths: string[]) =>
     invoke<PickAttachmentsResult>("load_attachments_from_paths", { paths }),
   pickAttachments: () => invoke<PickAttachmentsResult>("pick_attachments"),

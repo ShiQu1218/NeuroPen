@@ -5,15 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { LogicalSize, PhysicalPosition } from "@tauri-apps/api/dpi";
 import { useI18n } from "../i18n";
 import { mainWindowService } from "../services/mainWindowService";
-import {
-  useAppStore,
-  type AppLanguage,
-  type AppProfile,
-  type CustomLanguageVariant,
-  type PreferredLanguage,
-  type QuickActionCommand,
-  type ThemePreference,
-} from "../store/useAppStore";
+import { useAppStore, type QuickActionCommand } from "../store/useAppStore";
 import {
   buildOtherPreferenceCategory,
   buildQuickActionPreferenceCategory,
@@ -32,6 +24,7 @@ import {
   resolveRetainedDocumentInstruction,
   type PreviewAttachment,
 } from "../utils/previewAttachments";
+import { applySettingsToStore, type SettingsSavedPayload } from "../utils/settingsSync";
 import { clampToMonitorBounds } from "../utils/windowBounds";
 
 const ICON_SIZE = { width: 40, height: 40 };
@@ -57,23 +50,6 @@ export default function QuickActionIcon() {
   const visibleQuickActionCommands = quickActionCommands.filter(
     (command) => command.action !== "documentUpload" || (command.attachments?.length ?? 0) > 0,
   );
-  const setQuickActionCommands = useAppStore((s) => s.setQuickActionCommands);
-  const setOutputMode = useAppStore((s) => s.setOutputMode);
-  const setLlmProvider = useAppStore((s) => s.setLlmProvider);
-  const setLlmModel = useAppStore((s) => s.setLlmModel);
-  const setLlmModelOptions = useAppStore((s) => s.setLlmModelOptions);
-  const setLanguage = useAppStore((s) => s.setLanguage);
-  const setThemePreference = useAppStore((s) => s.setThemePreference);
-  const setPreferredLanguage = useAppStore((s) => s.setPreferredLanguage);
-  const setCustomLanguageVariants = useAppStore((s) => s.setCustomLanguageVariants);
-  const setModeAPrompt = useAppStore((s) => s.setModeAPrompt);
-  const setModeBPrompt = useAppStore((s) => s.setModeBPrompt);
-  const setModeCPrompt = useAppStore((s) => s.setModeCPrompt);
-  const setModeAStreamOutput = useAppStore((s) => s.setModeAStreamOutput);
-  const setModeBStreamOutput = useAppStore((s) => s.setModeBStreamOutput);
-  const setContextAwareTone = useAppStore((s) => s.setContextAwareTone);
-  const setPreferenceLearningEnabled = useAppStore((s) => s.setPreferenceLearningEnabled);
-  const setAppProfiles = useAppStore((s) => s.setAppProfiles);
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const [iconVisible, setIconVisible] = useState(true);
@@ -123,82 +99,11 @@ export default function QuickActionIcon() {
           fadeRaf.current = null;
         });
       });
-      unlistenSettings = await listen<{
-        outputMode?: "DirectInject" | "PreviewStream";
-        llmProvider?: "openAi" | "gemini" | "claude" | "grok" | "openRouter" | "ollama" | "llamaCpp" | "lmStudio" | "qwen" | "doubao" | "deepseek";
-        llmModel?: string;
-        llmModelOptions?: string[];
-        language?: AppLanguage;
-        themePreference?: ThemePreference;
-        preferredLanguage?: PreferredLanguage;
-        customLanguageVariants?: CustomLanguageVariant[];
-        modeAPrompt?: string;
-        modeBPrompt?: string;
-        modeCPrompt?: string;
-        modeAStreamOutput?: boolean;
-        modeBStreamOutput?: boolean;
-        contextAwareTone?: boolean;
-        quickActionCommands?: QuickActionCommand[];
-        preferenceLearningEnabled?: boolean;
-        appProfiles?: AppProfile[];
-      }>(
-        "neuropen://settings-saved",
-        (event) => {
-          if (event.payload.outputMode) {
-            setOutputMode(event.payload.outputMode);
-          }
-          if (event.payload.llmProvider) {
-            setLlmProvider(event.payload.llmProvider);
-          }
-          if (event.payload.llmModel) {
-            setLlmModel(event.payload.llmModel);
-          }
-          if (event.payload.llmModelOptions) {
-            setLlmModelOptions(event.payload.llmModelOptions);
-          }
-          if (event.payload.language) {
-            setLanguage(event.payload.language);
-          }
-          if (event.payload.themePreference) {
-            setThemePreference(event.payload.themePreference);
-          }
-          if (event.payload.customLanguageVariants) {
-            setCustomLanguageVariants(event.payload.customLanguageVariants);
-          }
-          if (event.payload.preferredLanguage) {
-            setPreferredLanguage(event.payload.preferredLanguage);
-          }
-          if (typeof event.payload.modeAPrompt === "string") {
-            setModeAPrompt(event.payload.modeAPrompt);
-          }
-          if (typeof event.payload.modeBPrompt === "string") {
-            setModeBPrompt(event.payload.modeBPrompt);
-          }
-          if (typeof event.payload.modeCPrompt === "string") {
-            setModeCPrompt(event.payload.modeCPrompt);
-          }
-          if (typeof event.payload.modeAStreamOutput === "boolean") {
-            setModeAStreamOutput(event.payload.modeAStreamOutput);
-          }
-          if (typeof event.payload.modeBStreamOutput === "boolean") {
-            setModeBStreamOutput(event.payload.modeBStreamOutput);
-          }
-          // Quick Action resolves app-profile prompt appendix at invoke time, so its
-          // local store must receive profile changes immediately after Apply.
-          if (typeof event.payload.contextAwareTone === "boolean") {
-            setContextAwareTone(event.payload.contextAwareTone);
-          }
-          if (event.payload.quickActionCommands) {
-            setQuickActionCommands(event.payload.quickActionCommands);
-          }
-          if (typeof event.payload.preferenceLearningEnabled === "boolean") {
-            setPreferenceLearningEnabled(event.payload.preferenceLearningEnabled);
-          }
-          if (event.payload.appProfiles) {
-            setAppProfiles(event.payload.appProfiles);
-          }
-        }
-      );
+      // Quick Action resolves app-profile prompt appendix at invoke time, so its
+      // local store must receive profile changes immediately after Apply.
+      unlistenSettings = await listen<SettingsSavedPayload>("neuropen://settings-saved", (event) => {
+        applySettingsToStore(event.payload);
+      });
     })();
     return () => {
       if (collapseTimer.current) {
@@ -213,7 +118,7 @@ export default function QuickActionIcon() {
       void setWindowFocusable(false);
       void setQaInteracting(false);
     };
-  }, [setAppProfiles, setContextAwareTone, setCustomLanguageVariants, setLanguage, setLlmModel, setLlmModelOptions, setLlmProvider, setModeAPrompt, setModeAStreamOutput, setModeBPrompt, setModeBStreamOutput, setModeCPrompt, setOutputMode, setPreferenceLearningEnabled, setPreferredLanguage, setQaInteracting, setQuickActionCommands, setThemePreference, setWindowFocusable]);
+  }, [setQaInteracting, setWindowFocusable]);
 
   useEffect(() => {
     void setWindowFocusable(false);

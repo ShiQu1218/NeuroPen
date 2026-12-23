@@ -9,16 +9,16 @@ import {
   createSelectionListenerState,
   initializeMainWindowRuntime,
   type ModeStartPayload,
-  type SettingsSavedPayload,
 } from "./mainWindow/controllerHelpers";
 import { registerScreenshotListeners } from "./mainWindow/screenshotListeners";
 import { registerSelectionListeners } from "./mainWindow/selectionListeners";
-import { registerSttFinalRouter } from "./mainWindow/sttFinalRouter";
+import { registerSttFinalRouter, type RecordingTarget } from "./mainWindow/sttFinalRouter";
 import { mainWindowService } from "../services/mainWindowService";
 import { resolveSttModelReference, useAppStore } from "../store/useAppStore";
 import { openAssistantDialog } from "../utils/previewWindow";
 import { normalizeSttEngine, normalizeSttLanguage } from "../utils/appText";
 import { generatePreferenceRequestId } from "../utils/preferenceLearning";
+import type { SettingsSavedPayload } from "../utils/settingsSync";
 
 export function useMainWindowController() {
   const { t } = useI18n();
@@ -65,9 +65,10 @@ export function useMainWindowController() {
     let recordingStartupInFlight = false;
     let recordingStopInFlight = false;
     // Keep the target captured for this recording separate from the selection
-    // watcher's latest lock. A later QA selection must not retarget its final STT.
-    let recordingFocusSessionId: number | undefined;
-    const pendingFinalFocusSessionIds: number[] = [];
+    // watcher's latest state. A later selection must not retarget its final STT.
+    let recordingTarget: RecordingTarget | undefined;
+    const pendingRecordings: RecordingTarget[] = [];
+    let routingCount = 0;
 
     const safeRegister: SafeRegister = async (event, handler) => {
       const u = await listen(event, handler);
@@ -88,11 +89,9 @@ export function useMainWindowController() {
       // resolves. Queue the captured target before awaiting so that event always
       // consumes the right recording, rather than leaving a stale token for the
       // next final result.
-      const stoppedFocusSessionId = recordingFocusSessionId;
-      recordingFocusSessionId = undefined;
-      if (stoppedFocusSessionId !== undefined) {
-        pendingFinalFocusSessionIds.push(stoppedFocusSessionId);
-      }
+      const stoppedRecording = recordingTarget ?? { selectedText: "" };
+      recordingTarget = undefined;
+      pendingRecordings.push(stoppedRecording);
       try {
         const normalizedSttEngine = normalizeSttEngine(store.sttEngine);
         await mainWindowService.stopRecording(
@@ -105,11 +104,9 @@ export function useMainWindowController() {
       } catch (err) {
         // A final/error event may already have consumed this entry. Remove only
         // this recording's still-pending token so a newer final cannot inherit it.
-        if (stoppedFocusSessionId !== undefined) {
-          const pendingIndex = pendingFinalFocusSessionIds.indexOf(stoppedFocusSessionId);
-          if (pendingIndex !== -1) {
-            pendingFinalFocusSessionIds.splice(pendingIndex, 1);
-          }
+        const pendingIndex = pendingRecordings.indexOf(stoppedRecording);
+        if (pendingIndex !== -1) {
+          pendingRecordings.splice(pendingIndex, 1);
         }
         console.error("[App] stop_recording failed:", err);
         store.setSttError(String(err));
@@ -124,12 +121,11 @@ export function useMainWindowController() {
       if (recordingStopInFlight) return;
       recordingStopInFlight = true;
       const store = useAppStore.getState();
-      const sessionId = recordingFocusSessionId;
+      const sessionId = recordingTarget?.focusSessionId;
       try {
         await mainWindowService.cancelRecording();
         store.setIsRecording(false);
-        recordingFocusSessionId = undefined;
-        mainWindowService.setActiveFocusSession(undefined);
+        recordingTarget = undefined;
         setStatusMsg(tLive("status.recordingCancelled"));
         if (sessionId !== undefined) {
           // The audio is already discarded: a restore failure is not a failed cancel.
@@ -176,7 +172,7 @@ export function useMainWindowController() {
       return false;
     };
 
-    const startRecordingCapture = async (focusSessionId?: number) => {
+    const startRecordingCapture = async ({ focusSessionId, selectedText }: RecordingTarget) => {
       const store = useAppStore.getState();
       // Avoid opening the microphone at all if the key was released while an
       // earlier preparation step (for example API-key validation) was pending.
@@ -195,8 +191,7 @@ export function useMainWindowController() {
         await mainWindowService.startRecording();
         // Commit this token only after native capture accepted the start. A
         // rejected newer hotkey must not retarget a still-pending final result.
-        recordingFocusSessionId = focusSessionId;
-        mainWindowService.setActiveFocusSession(focusSessionId);
+        recordingTarget = { focusSessionId, selectedText };
         store.setIsRecording(true);
         // Do not time-limit this latch: starting some audio devices can take longer
         // than the old 800 ms grace period. Once released, capture must stop even
@@ -302,6 +297,8 @@ export function useMainWindowController() {
       await registerSelectionListeners({
         safeRegister,
         selectionState,
+        isBusy: () =>
+          useAppStore.getState().isRecording || pendingRecordings.length > 0 || routingCount > 0,
       });
 
       // ── 1. hotkey PRESS → start recording ──
@@ -334,7 +331,10 @@ export function useMainWindowController() {
           if (has_selection && selected_text && store.selectionEnabled) {
             await prepareSelectionRecording(selected_text);
             if (await ensureSttReady(sttEngine)) {
-              await startRecordingCapture(event.payload.sessionId);
+              await startRecordingCapture({
+                focusSessionId: event.payload.sessionId,
+                selectedText: selected_text,
+              });
             }
           } else {
             store.setCurrentMode("A");
@@ -342,7 +342,7 @@ export function useMainWindowController() {
               ? "status.recordingPressToStop"
               : "status.recordingReleaseToStop"));
             if (await ensureSttReady(sttEngine)) {
-              await startRecordingCapture(event.payload.sessionId);
+              await startRecordingCapture({ focusSessionId: event.payload.sessionId, selectedText: "" });
             }
           }
         } finally {
@@ -351,6 +351,10 @@ export function useMainWindowController() {
       });
 
       await safeRegister("neuropen://recording-press", handleRecordingPress);
+      // Sent directly: the status text is unchanged, so the state effect would not
+      // bring the already hidden indicator back.
+      await safeRegister("neuropen://transcription-busy", () =>
+        emit("neuropen://status", { message: tLive("status.recognizing") }));
       await safeRegister("neuropen://recording-finish", () => requestRecordingAction("finish"));
       await safeRegister("neuropen://recording-cancel", () => requestRecordingAction("cancel"));
 
@@ -389,14 +393,22 @@ export function useMainWindowController() {
       });
 
       await registerSttFinalRouter({
-        safeRegister,
+        safeRegister: (event, handler) =>
+          safeRegister(event, async (payload) => {
+            routingCount += 1;
+            try {
+              await handler(payload as Parameters<typeof handler>[0]);
+            } finally {
+              routingCount -= 1;
+            }
+          }),
         t: tLive,
         setStatusMsg,
         setSttError,
-        takeFocusSessionId: () => pendingFinalFocusSessionIds.shift(),
+        takeRecording: () => pendingRecordings.shift(),
       });
 
-      await safeRegister<{ text: string; outputMode: "DirectInject" | "PreviewStream"; requestId?: string }>(
+      await safeRegister<{ text: string; outputMode: "DirectInject" | "PreviewStream"; truncated: boolean; requestId?: string }>(
         "llm://result",
         (event) => {
           const store = useAppStore.getState();
@@ -408,6 +420,7 @@ export function useMainWindowController() {
           // main-window store so PreviewStream sessions can be persisted even
           // though incremental tokens belong to the Preview window.
           store.setLlmOutput(event.payload.text);
+          store.setLlmTruncated(event.payload.truncated);
 
           if (event.payload.text.trim() && !store.incognito && store.historyEnabled) {
             const mode = store.currentMode || "C";
@@ -439,7 +452,7 @@ export function useMainWindowController() {
       await safeRegister<{ message: string }>("stt://error", (event) => {
         console.error("[App] stt://error:", event.payload.message);
         const store = useAppStore.getState();
-        pendingFinalFocusSessionIds.shift();
+        pendingRecordings.shift();
         store.setSttError(event.payload.message);
         store.setIsRecording(false);
         setStatusMsg(tLive("status.sttError", { reason: event.payload.message }));

@@ -1,15 +1,15 @@
-use crate::{audio_capture, stt};
+use crate::{audio_capture, llm::LlmProvider, stt};
 
-/// Store the OpenAI API key (in OS credential store + in-process cache).
+/// Store one provider's LLM API key (in OS credential store + in-process cache).
 #[tauri::command]
-pub fn set_api_key(key: String) -> Result<(), String> {
-    stt::set_api_key(key)
+pub fn set_api_key(provider: LlmProvider, key: String) -> Result<(), String> {
+    stt::set_api_key(&provider, key)
 }
 
-/// Check whether an API key has been configured.
+/// Check whether the provider can be used: local providers need no key.
 #[tauri::command]
-pub fn has_api_key() -> bool {
-    stt::has_api_key()
+pub fn has_api_key(provider: LlmProvider) -> bool {
+    stt::has_api_key(&provider)
 }
 
 #[tauri::command]
@@ -52,18 +52,6 @@ pub fn cancel_local_stt_download() -> bool {
 #[tauri::command]
 pub fn delete_local_stt_model(model_id: String) -> Result<(), String> {
     stt::delete_local_stt_model(model_id)
-}
-
-/// Select one installed local STT model as active and return its path.
-#[tauri::command]
-pub fn select_local_stt_model(model_id: String) -> Result<String, String> {
-    stt::select_local_stt_model(model_id)
-}
-
-/// Check if currently recording.
-#[tauri::command]
-pub fn is_recording() -> bool {
-    stt::is_recording()
 }
 
 /// List available audio input devices.

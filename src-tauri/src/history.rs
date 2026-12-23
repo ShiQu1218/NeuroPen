@@ -182,7 +182,7 @@ fn save_to_disk(entries: &[HistoryEntry]) -> Result<(), String> {
         .map_err(|error| format!("Failed to save history data: {error}"))
 }
 
-fn persist_mutation<T, R>(
+pub(crate) fn persist_mutation<T, R>(
     state: &mut T,
     mutate: impl FnOnce(&mut T) -> R,
     persist: impl FnOnce(&T) -> Result<(), String>,
@@ -227,7 +227,19 @@ fn prune_expired(entries: &mut Vec<HistoryEntry>) -> bool {
     entries.len() != before
 }
 
-/// Append a new history entry. Automatically truncates to `MAX_ENTRIES`.
+/// Drops the oldest non-favorited entries above the size limit, never the newest entry.
+fn prune_overflow(entries: &mut Vec<HistoryEntry>) {
+    while entries.len() > MAX_ENTRIES {
+        match entries.iter().rposition(|entry| !entry.favorited) {
+            Some(index) if index > 0 => {
+                entries.remove(index);
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Append a new history entry and prune the list.
 pub fn save(
     mode: &str,
     input_text: &str,
@@ -276,9 +288,7 @@ pub fn save(
         |entries| {
             prune_expired(entries);
             entries.insert(0, entry); // newest first
-            if entries.len() > MAX_ENTRIES {
-                entries.truncate(MAX_ENTRIES);
-            }
+            prune_overflow(entries);
         },
         |entries| save_to_disk(entries),
     )
@@ -418,8 +428,8 @@ pub fn search(query: &str) -> Result<Vec<HistoryEntry>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        atomic_write_backup_path, atomic_write_file, persist_mutation, recover_atomic_write,
-        FeedbackRating, HistoryEntry,
+        atomic_write_backup_path, atomic_write_file, persist_mutation, prune_overflow,
+        recover_atomic_write, FeedbackRating, HistoryEntry, MAX_ENTRIES,
     };
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -472,6 +482,32 @@ mod tests {
         assert_eq!(entry.preference_category_key, None);
         assert_eq!(entry.preference_category_label, None);
         assert_eq!(entry.quick_action_command_id, None);
+    }
+
+    fn entry(id: usize, favorited: bool) -> HistoryEntry {
+        serde_json::from_value(serde_json::json!({
+            "id": id.to_string(), "timestamp": 0, "mode": "A", "inputText": "",
+            "instruction": "", "output": "", "provider": "", "model": "",
+            "favorited": favorited,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn full_history_drops_the_oldest_entry_that_is_not_a_favorite() {
+        let mut entries: Vec<_> = (0..=MAX_ENTRIES)
+            .map(|id| entry(id, id == MAX_ENTRIES))
+            .collect();
+        prune_overflow(&mut entries);
+        assert_eq!(entries.len(), MAX_ENTRIES);
+        assert!(entries.last().unwrap().favorited);
+        assert!(!entries
+            .iter()
+            .any(|e| e.id == (MAX_ENTRIES - 1).to_string()));
+
+        let mut entries: Vec<_> = (0..=MAX_ENTRIES).map(|id| entry(id, id > 0)).collect();
+        prune_overflow(&mut entries);
+        assert_eq!(entries.len(), MAX_ENTRIES + 1);
     }
 
     #[test]

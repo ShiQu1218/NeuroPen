@@ -17,10 +17,8 @@ import {
   normalizeLlmModelOptions,
 } from "../store/appStoreDefaults";
 import { useAppStore, type LlmProvider } from "../store/useAppStore";
-import {
-  resolveLlmProviderModelState,
-  type LlmSettingsSavedPayload,
-} from "../utils/llmProviderModels";
+import { resolveLlmProviderModelState } from "../utils/llmProviderModels";
+import type { SettingsSavedPayload } from "../utils/settingsSync";
 
 type Translate = ReturnType<typeof useI18n>["t"];
 type TrayMenuItem =
@@ -87,7 +85,7 @@ async function persistProviderModel(
     llmProvider: provider,
     llmModel: model,
     llmModelOptions: nextOptions,
-  } satisfies LlmSettingsSavedPayload);
+  } satisfies SettingsSavedPayload);
 }
 
 function buildLocalModelItems(

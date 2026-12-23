@@ -9,29 +9,37 @@
 //!   The injected text sits right after the cursor position.
 //!   We simulate Backspace N times to remove the injected characters.
 
+use crate::selection::{is_any_modifier_held, is_key_held, user_input_generation};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const VK_Z: i32 = 0x5A;
+const KEY_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A record of a single direct injection that can be undone.
 #[derive(Debug, Clone)]
-pub struct InjectionRecord {
+struct InjectionRecord {
     /// The window handle that received the injection.
-    pub hwnd: isize,
-    /// Text that was injected (to be removed on undo).
-    pub injected: String,
+    hwnd: isize,
+    /// Backspaces needed to remove the injected text.
+    backspaces: usize,
+    /// User input counter at injection time. Once it moves, the text before the
+    /// cursor may no longer be the injected text.
+    input_generation: u64,
 }
 
 static LAST_INJECTION: Mutex<Option<InjectionRecord>> = Mutex::new(None);
+static UNDO_RUNNING: Mutex<()> = Mutex::new(());
 
 /// Records a completed injection for potential undo.
-pub fn record_injection(hwnd: isize, injected: String) {
-    if let Ok(mut guard) = LAST_INJECTION.lock() {
-        println!(
-            "[undo] Recorded injection of {} chars for HWND {}",
-            injected.len(),
-            hwnd
-        );
-        *guard = Some(InjectionRecord { hwnd, injected });
-    }
+pub fn record_injection(hwnd: isize, injected: &str) {
+    let backspaces = count_backspaces(injected);
+    println!("[undo] Recorded injection of {backspaces} chars for HWND {hwnd}");
+    set_last_injection(Some(InjectionRecord {
+        hwnd,
+        backspaces,
+        input_generation: user_input_generation(),
+    }));
 }
 
 /// Drops any pending direct-injection undo record.
@@ -39,131 +47,156 @@ pub fn record_injection(hwnd: isize, injected: String) {
 /// Replace flows can overwrite a selection, so backspacing the previous record
 /// afterwards would delete unrelated user content.
 pub fn clear_last_injection() {
+    set_last_injection(None);
+}
+
+fn set_last_injection(record: Option<InjectionRecord>) {
     if let Ok(mut guard) = LAST_INJECTION.lock() {
-        *guard = None;
+        *guard = record;
     }
+}
+
+/// Counts user-visible characters, because editors delete a whole emoji sequence or
+/// accented letter with one Backspace.
+///
+/// shortcut: covers emoji and Latin combining marks only and counts too few when unsure,
+/// use the unicode-segmentation crate if undo must be exact for every script.
+fn count_backspaces(text: &str) -> usize {
+    let mut count = 0;
+    let mut open_flag = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let is_flag_half = matches!(ch, '\u{1F1E6}'..='\u{1F1FF}');
+        if is_flag_half && open_flag {
+            open_flag = false;
+            continue;
+        }
+        open_flag = is_flag_half;
+        match ch {
+            '\r' if chars.peek() == Some(&'\n') => {}
+            // Zero-width joiner: the next character belongs to the same emoji.
+            '\u{200D}' => {
+                chars.next();
+            }
+            '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FE20}'..='\u{FE2F}'
+            | '\u{1F3FB}'..='\u{1F3FF}'
+            | '\u{E0020}'..='\u{E01EF}' => {}
+            _ => count += 1,
+        }
+    }
+    count
 }
 
 /// Reverts the last recorded injection by simulating Backspace keys.
-/// Returns `Ok(true)` if an undo was performed, `Ok(false)` if nothing to undo.
-pub fn undo_last_injection() -> Result<bool, String> {
+/// Returns `Ok(true)` if an undo was performed, `Ok(false)` if nothing to undo, and
+/// `None` when another undo is still running.
+pub fn undo_last_injection() -> Option<Result<bool, String>> {
+    let _running = UNDO_RUNNING.try_lock().ok()?;
     let record = LAST_INJECTION
         .lock()
-        .map_err(|e| format!("Mutex poisoned: {e}"))?
-        .take();
-
-    match record {
-        Some(mut rec) => {
-            // Verify the record's original target rather than the latest global
-            // lock. A newer session may have captured another HWND meanwhile.
-            if !crate::window_focus::is_foreground_hwnd(rec.hwnd) {
-                // Put the record back so undo can be retried after refocusing.
-                if let Ok(mut guard) = LAST_INJECTION.lock() {
-                    *guard = Some(rec);
-                }
-                return Err("焦點視窗已變更，取消復原。請切回原視窗後再試。".into());
-            }
-
-            let char_count = rec.injected.chars().count();
-            println!("[undo] Undoing {} chars for HWND {}", char_count, rec.hwnd);
-
-            if let Err(failure) = simulate_backspaces(char_count, rec.hwnd) {
-                // Backspace removes from the end of the injected text. Keep the
-                // untouched prefix so a retry after refocusing cannot delete more
-                // text than remains from this injection.
-                let remaining_count = char_count.saturating_sub(failure.removed);
-                if remaining_count > 0 {
-                    rec.injected = rec.injected.chars().take(remaining_count).collect();
-                    if let Ok(mut guard) = LAST_INJECTION.lock() {
-                        *guard = Some(rec);
-                    }
-                }
-                return Err(failure.message);
-            }
-
-            Ok(true)
-        }
-        None => {
-            println!("[undo] Nothing to undo");
-            Ok(false)
-        }
-    }
-}
-
-struct UndoFailure {
-    removed: usize,
-    message: String,
-}
-
-/// Simulate N Backspace keystrokes via SendInput.
-#[cfg(target_os = "windows")]
-fn simulate_backspaces(count: usize, hwnd: isize) -> Result<(), UndoFailure> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        .ok()
+        .and_then(|mut guard| guard.take());
+    let Some(record) = record else {
+        println!("[undo] Nothing to undo");
+        return Some(Ok(false));
     };
 
-    const VK_BACK: u16 = 0x08;
-
-    let mut removed = 0;
-    for _ in 0..count {
-        // The target can change during a long undo. Check immediately before
-        // every key so remaining Backspaces never continue in the new window.
-        if !crate::window_focus::is_foreground_hwnd(hwnd) {
-            return Err(UndoFailure {
-                removed,
-                message: "焦點視窗已變更，已停止復原。請切回原視窗後再試。".into(),
-            });
-        }
-        let inputs = [
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(VK_BACK),
-                        wScan: 0,
-                        dwFlags: Default::default(),
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(VK_BACK),
-                        wScan: 0,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-        ];
-
-        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-        if sent != inputs.len() as u32 {
-            // A key-down may already have reached the target even if the
-            // matching key-up did not. Treat it as consumed to avoid a retry
-            // deleting one extra character.
-            if sent > 0 {
-                removed += 1;
-            }
-            return Err(UndoFailure {
-                removed,
-                message: "SendInput failed for Backspace".into(),
-            });
-        }
-        removed += 1;
-        // Small delay between keystrokes to avoid overwhelming the target app
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    // Alt+Backspace is itself an undo shortcut in many editors, so the hotkey must be
+    // released before the first Backspace.
+    if !wait_for_hotkey_release() {
+        set_last_injection(Some(record));
+        return Some(Err("請先放開快速鍵，再試一次復原。".into()));
     }
 
+    println!(
+        "[undo] Undoing {} chars for HWND {}",
+        record.backspaces, record.hwnd
+    );
+    Some(send_backspaces(record).map(|()| true))
+}
+
+fn wait_for_hotkey_release() -> bool {
+    let deadline = Instant::now() + KEY_RELEASE_TIMEOUT;
+    while is_any_modifier_held() || is_key_held(VK_Z) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// Sends the remaining Backspaces one by one. The target is checked before every key, and
+/// an interrupted undo keeps only the part that was not removed yet.
+fn send_backspaces(mut record: InjectionRecord) -> Result<(), String> {
+    while record.backspaces > 0 {
+        if user_input_generation() != record.input_generation {
+            return Err("貼上後已有其他輸入，已取消復原以免刪除其他文字。".into());
+        }
+        // Verify the record's original target rather than the latest global
+        // lock. A newer session may have captured another HWND meanwhile.
+        if !crate::window_focus::is_foreground_hwnd(record.hwnd) {
+            set_last_injection(Some(record));
+            return Err("焦點視窗已變更，已停止復原。請切回原視窗後再試。".into());
+        }
+        if is_any_modifier_held() {
+            set_last_injection(Some(record));
+            return Err("復原時有按鍵被按住，已停止復原。請放開後再試。".into());
+        }
+        // A key-down may reach the target even when the call reports a failure,
+        // so count it as removed first to never delete one character too many.
+        record.backspaces -= 1;
+        if !press_backspace() {
+            set_last_injection(Some(record));
+            return Err("此應用程式不支援自動復原。".into());
+        }
+        // Small delay between keystrokes to avoid overwhelming the target app
+        std::thread::sleep(Duration::from_millis(5));
+    }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn press_backspace() -> bool {
+    use crate::injection::key_input;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, KEYEVENTF_KEYUP};
+
+    const VK_BACK: u16 = 0x08;
+    let inputs = [
+        key_input(VK_BACK, 0, Default::default()),
+        key_input(VK_BACK, 0, KEYEVENTF_KEYUP),
+    ];
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    sent == inputs.len() as u32
 }
 
 #[cfg(not(target_os = "windows"))]
-fn simulate_backspaces(count: usize, _hwnd: isize) -> Result<(), UndoFailure> {
-    let _ = count;
-    Ok(())
+fn press_backspace() -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backspaces_match_visible_characters() {
+        for (text, expected) in [
+            ("", 0),
+            ("你好 a", 4),
+            ("a\r\nb\nc", 5),
+            ("e\u{0301}", 1),
+            ("👍🏽", 1),
+            ("👨‍👩‍👧", 1),
+            ("❤️", 1),
+            ("🇹🇼🇯🇵", 2),
+        ] {
+            assert_eq!(count_backspaces(text), expected, "{text:?}");
+        }
+    }
 }

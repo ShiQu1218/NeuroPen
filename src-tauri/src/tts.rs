@@ -8,8 +8,8 @@
 //!   `tts://done`        — playback finished
 //!   `tts://error(msg)`  — synthesis/playback failure
 
+use crate::model_download::{DownloadArtifact, ModelDownload};
 use crate::{tts_kokoro, tts_models};
-use futures_util::StreamExt;
 use once_cell::sync::Lazy;
 use std::io::{Cursor, Read, Write};
 use std::path::PathBuf;
@@ -20,11 +20,9 @@ use tauri::Emitter;
 
 pub use crate::tts_models::LocalTtsModel;
 
-static TTS_PLAYING: AtomicBool = AtomicBool::new(false);
 static TTS_SESSION: AtomicU64 = AtomicU64::new(0);
 static TTS_OUTPUT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-static MODEL_DOWNLOAD_ACTIVE: AtomicBool = AtomicBool::new(false);
-static MODEL_DOWNLOAD_CANCEL: AtomicBool = AtomicBool::new(false);
+static MODEL_DOWNLOAD: ModelDownload = ModelDownload::new("tts://model-download-progress");
 
 #[derive(Clone)]
 struct ActiveTtsSession {
@@ -195,10 +193,6 @@ fn parse_speaker_id(value: Option<&str>) -> Result<Option<u32>, String> {
     Ok(Some(speaker_id))
 }
 
-pub fn is_playing() -> bool {
-    TTS_PLAYING.load(Ordering::Relaxed)
-}
-
 pub fn stop_playback() {
     let active = ACTIVE_TTS_SESSION
         .lock()
@@ -222,7 +216,6 @@ fn begin_tts_session(on_start: impl FnOnce()) -> (u64, Arc<AtomicBool>) {
         previous.stop_flag.store(true, Ordering::SeqCst);
     }
 
-    TTS_PLAYING.store(true, Ordering::SeqCst);
     on_start();
     (session_id, stop_flag)
 }
@@ -243,7 +236,6 @@ fn finish_tts_session(
     }
 
     *active = None;
-    TTS_PLAYING.store(false, Ordering::SeqCst);
     on_finish();
     true
 }
@@ -264,147 +256,31 @@ pub async fn install_local_tts_model(
 ) -> Result<LocalTtsModel, String> {
     let entry = tts_models::catalog_entry_by_id(&model_id)
         .ok_or_else(|| format!("Unknown local TTS model id: {model_id}"))?;
-    let install_artifacts = tts_models::install_artifacts(entry)?;
-    let already_installed = tts_models::is_entry_installed(entry)?;
-
-    if !already_installed {
-        if MODEL_DOWNLOAD_ACTIVE.swap(true, Ordering::SeqCst) {
-            return Err("Another model download is in progress".to_string());
-        }
-        MODEL_DOWNLOAD_CANCEL.store(false, Ordering::SeqCst);
-        let client = reqwest::Client::new();
-
-        let download_result: Result<(), String> = async {
-            let mut downloaded: u64 = install_artifacts
-                .iter()
-                .filter_map(|artifact| artifact.path.metadata().ok().map(|meta| meta.len()))
-                .sum();
-            let mut total_bytes: Option<u64> = None;
-
-            let _ = app.emit(
-                "tts://model-download-progress",
-                serde_json::json!({
-                    "modelId": model_id,
-                    "status": "start",
-                    "downloadedBytes": downloaded,
-                    "totalBytes": total_bytes,
-                    "progressPct": 0.0f64,
-                }),
-            );
-
-            for artifact in &install_artifacts {
-                if artifact.path.is_file() {
-                    continue;
-                }
-
-                if let Some(parent) = artifact.path.parent() {
-                    tokio::fs::create_dir_all(parent)
-                        .await
-                        .map_err(|e| format!("Failed to create TTS model directory: {e}"))?;
-                }
-
-                let response = client
-                    .get(&artifact.download_url)
-                    .send()
-                    .await
-                    .map_err(|e| format!("Failed to download TTS model artifact: {e}"))?;
-                if !response.status().is_success() {
-                    return Err(format!(
-                        "Failed to download TTS model artifact: HTTP {}",
-                        response.status()
-                    ));
-                }
-
-                if let Some(content_length) = response.content_length() {
-                    total_bytes = Some(total_bytes.unwrap_or(downloaded) + content_length);
-                }
-
-                let temp_path = artifact.path.with_extension("download");
-                let mut file = tokio::fs::File::create(&temp_path)
-                    .await
-                    .map_err(|e| format!("Failed to create TTS temp file: {e}"))?;
-                let mut stream = response.bytes_stream();
-
-                while let Some(chunk) = stream.next().await {
-                    if MODEL_DOWNLOAD_CANCEL.load(Ordering::SeqCst) {
-                        let _ = tokio::fs::remove_file(&temp_path).await;
-                        let _ = app.emit(
-                            "tts://model-download-progress",
-                            serde_json::json!({
-                                "modelId": model_id,
-                                "status": "cancelled",
-                                "downloadedBytes": downloaded,
-                                "totalBytes": total_bytes,
-                                "progressPct": 0.0f64,
-                            }),
-                        );
-                        return Err("Model download cancelled".to_string());
-                    }
-
-                    let bytes =
-                        chunk.map_err(|e| format!("Failed to read TTS download chunk: {e}"))?;
-                    tokio::io::AsyncWriteExt::write_all(&mut file, &bytes)
-                        .await
-                        .map_err(|e| format!("Failed to write TTS model file: {e}"))?;
-                    downloaded += bytes.len() as u64;
-                    let progress_pct = total_bytes
-                        .filter(|total| *total > 0)
-                        .map(|total| ((downloaded as f64 / total as f64) * 100.0).min(100.0))
-                        .unwrap_or(0.0);
-                    let _ = app.emit(
-                        "tts://model-download-progress",
-                        serde_json::json!({
-                            "modelId": model_id,
-                            "status": "downloading",
-                            "downloadedBytes": downloaded,
-                            "totalBytes": total_bytes,
-                            "progressPct": progress_pct,
-                        }),
-                    );
-                }
-
-                tokio::fs::rename(&temp_path, &artifact.path)
-                    .await
-                    .map_err(|e| format!("Failed to finalize TTS model file: {e}"))?;
+    if !tts_models::is_entry_installed(entry)? {
+        let artifacts: Vec<DownloadArtifact> = tts_models::install_artifacts(entry)?
+            .into_iter()
+            .map(|artifact| DownloadArtifact {
+                path: artifact.path,
+                url: artifact.download_url,
+            })
+            .collect();
+        let extract_bundle = async {
+            if entry.engine != tts_models::LocalTtsEngine::Kokoro {
+                return Ok(());
             }
-
-            if entry.engine == tts_models::LocalTtsEngine::Kokoro {
-                let archive_path = install_artifacts
-                    .first()
-                    .map(|artifact| artifact.path.clone())
-                    .ok_or("Kokoro install artifact is missing")?;
-                tokio::task::spawn_blocking(move || {
-                    tts_models::extract_kokoro_archive(entry, &archive_path)
-                })
-                .await
-                .map_err(|e| format!("TTS model extraction task panicked: {e}"))??;
-            }
-
-            let _ = app.emit(
-                "tts://model-download-progress",
-                serde_json::json!({
-                    "modelId": model_id,
-                    "status": "done",
-                    "downloadedBytes": downloaded,
-                    "totalBytes": total_bytes,
-                    "progressPct": 100.0f64,
-                }),
-            );
-            Ok(())
-        }
-        .await;
-
-        MODEL_DOWNLOAD_ACTIVE.store(false, Ordering::SeqCst);
-        if let Err(err) = download_result {
-            let _ = app.emit(
-                "tts://model-download-progress",
-                serde_json::json!({
-                    "modelId": model_id,
-                    "status": "error",
-                }),
-            );
-            return Err(err);
-        }
+            let archive_path = artifacts
+                .first()
+                .map(|artifact| artifact.path.clone())
+                .ok_or("Kokoro install artifact is missing")?;
+            tokio::task::spawn_blocking(move || {
+                tts_models::extract_kokoro_archive(entry, &archive_path)
+            })
+            .await
+            .map_err(|e| format!("TTS model extraction task panicked: {e}"))?
+        };
+        MODEL_DOWNLOAD
+            .run(&app, &model_id, &artifacts, extract_bundle)
+            .await?;
     }
 
     tts_models::list_local_tts_models()?
@@ -414,12 +290,7 @@ pub async fn install_local_tts_model(
 }
 
 pub fn cancel_local_tts_download() -> bool {
-    if MODEL_DOWNLOAD_ACTIVE.load(Ordering::SeqCst) {
-        MODEL_DOWNLOAD_CANCEL.store(true, Ordering::SeqCst);
-        true
-    } else {
-        false
-    }
+    MODEL_DOWNLOAD.cancel()
 }
 
 pub fn delete_local_tts_model(model_id: String) -> Result<(), String> {
@@ -682,12 +553,10 @@ mod tests {
             || stale_finish_callback.store(true, Ordering::SeqCst)
         ));
         assert!(!stale_finish_called.load(Ordering::SeqCst));
-        assert!(is_playing());
         assert!(finish_tts_session(
             second_session_id,
             &second_stop_flag,
             || {}
         ));
-        assert!(!is_playing());
     }
 }

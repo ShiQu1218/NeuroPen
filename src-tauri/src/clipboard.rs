@@ -195,6 +195,18 @@ mod win32 {
             Ok(())
         }
     }
+
+    /// Put a snapshot back. Clipboard must already be open.
+    pub fn write_contents(contents: &ClipboardContents) -> Result<(), String> {
+        match contents {
+            ClipboardContents::Empty => unsafe {
+                EmptyClipboard()
+                    .map_err(|error| format!("EmptyClipboard failed while restoring: {error}"))
+            },
+            ClipboardContents::UnicodeText(text) => write_text(text),
+            ClipboardContents::Unsupported { .. } => Ok(()),
+        }
+    }
 }
 
 fn unsupported_format_error() -> String {
@@ -286,8 +298,7 @@ fn clipboard_cache_needs_refresh(cache: Option<&ClipboardCache>, session_id: u64
 /// Saves the current clipboard contents for one interaction session.
 ///
 /// Rich/binary clipboard data is recorded as unsupported and is never replaced.
-/// A completed temporary write from another session must be restored before a
-/// newer session can claim the clipboard.
+/// A temporary write left over from another session is restored first.
 pub fn cache_clipboard_for_session(session_id: u64) -> Result<(), String> {
     if session_id == 0 {
         return Err("找不到輸入目標工作階段，請重新開始".into());
@@ -297,15 +308,16 @@ pub fn cache_clipboard_for_session(session_id: u64) -> Result<(), String> {
 }
 
 fn cache_clipboard_for_session_locked(session_id: u64) -> Result<(), String> {
-    {
-        let cache = CLIPBOARD_CACHE
-            .lock()
-            .map_err(|error| format!("Clipboard cache lock poisoned: {error}"))?;
-        if let Some(existing) = cache.as_ref() {
-            if existing.session_id != session_id && existing.modified_by_app {
-                return Err("上一個操作仍在還原剪貼簿，請稍後再試".into());
-            }
-        }
+    let has_unrestored_session = CLIPBOARD_CACHE
+        .lock()
+        .map_err(|error| format!("Clipboard cache lock poisoned: {error}"))?
+        .as_ref()
+        .is_some_and(|cache| cache.session_id != session_id && cache.modified_by_app);
+    if has_unrestored_session {
+        // The earlier session never restored its snapshot. Do it now, so one
+        // interrupted operation cannot block every later one.
+        restore_clipboard_locked(None)
+            .map_err(|error| format!("無法還原上一個操作的剪貼簿，請稍後再試：{error}"))?;
     }
 
     #[cfg(target_os = "windows")]
@@ -359,46 +371,38 @@ pub fn ensure_clipboard_cache_for_session_locked(session_id: u64) -> Result<(), 
     cache_clipboard_for_session_locked(session_id)
 }
 
-/// Legacy wrapper: cache data for the currently locked focus session.
-pub fn cache_clipboard() -> Result<(), String> {
-    cache_clipboard_for_session(crate::window_focus::get_locked_session_id())
-}
+/// Sends a copy shortcut and returns the text it produced, then puts the previous
+/// plain-text or empty clipboard back. The clipboard is never written when the shortcut
+/// copied nothing, and rich contents that cannot be restored are never put at risk.
+#[cfg(target_os = "windows")]
+pub fn probe_copied_text(
+    send_copy: impl FnOnce() -> bool,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    let _op = acquire_op_lock().ok()?;
+    let (original, sequence) =
+        win32::with_open(|| Ok((win32::snapshot()?, win32::sequence_number()))).ok()?;
+    if matches!(original, ClipboardContents::Unsupported { .. }) || !send_copy() {
+        return None;
+    }
 
-/// Reads clipboard text (called after simulating Ctrl+C in Mode B).
-pub fn read_clipboard() -> Result<String, String> {
-    #[cfg(target_os = "windows")]
-    {
-        let text = win32::with_open(win32::read_text)?;
-        println!("[clipboard] Read {} chars", text.len());
-        Ok(text)
+    let deadline = std::time::Instant::now() + timeout;
+    while win32::sequence_number() == sequence {
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok(String::new())
-    }
-}
 
-/// Reads clipboard text and records the sequence number captured while the
-/// clipboard is still open. Used after Ctrl+C in a cached interaction.
-pub fn read_clipboard_for_session(session_id: u64) -> Result<String, String> {
-    #[cfg(target_os = "windows")]
-    {
-        let (text, sequence) = win32::with_open(|| {
-            let text = win32::read_text()?;
-            Ok((text, win32::sequence_number()))
-        })?;
-        mark_cache_written(session_id, sequence)?;
-        println!(
-            "[clipboard] Read {} chars for session {session_id}",
-            text.len()
-        );
-        Ok(text)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        mark_cache_written(session_id, 0)?;
-        Ok(String::new())
-    }
+    // Read and restore in one open so no other program can write in between.
+    win32::with_open(|| {
+        let copied = win32::read_text();
+        win32::write_contents(&original)?;
+        copied
+    })
+    .ok()
+    .map(|text| text.trim().to_string())
+    .filter(|text| !text.is_empty())
 }
 
 /// Writes temporary injection content for a matching interaction session.
@@ -466,28 +470,6 @@ pub fn write_clipboard_for_session(text: &str, session_id: u64) -> Result<(), St
     Ok(())
 }
 
-/// Writes text only when the currently visible clipboard contains restorable
-/// plain text. This protects the UI Automation/selection fallback, which does
-/// not own an interaction cache.
-pub fn write_clipboard(text: &str) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        win32::with_open(|| {
-            if matches!(win32::snapshot()?, ClipboardContents::Unsupported { .. }) {
-                return Err(unsupported_format_error());
-            }
-            win32::write_text(text)
-        })?;
-        println!("[clipboard] Wrote {} chars", text.len());
-        Ok(())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = text;
-        Ok(())
-    }
-}
-
 /// Explicit user Copy action. Unlike temporary injection, this intentionally
 /// replaces every clipboard format and invalidates any pending restoration.
 pub fn replace_clipboard_intentionally(text: &str) -> Result<(), String> {
@@ -513,6 +495,16 @@ pub fn replace_clipboard_intentionally(text: &str) -> Result<(), String> {
 /// the newer user clipboard data wins.
 pub fn restore_clipboard_for_session(session_id: Option<u64>) -> Result<(), String> {
     let _op = acquire_op_lock()?;
+    if restore_clipboard_locked(session_id)? {
+        Ok(())
+    } else {
+        Err("剪貼簿已由其他程式更新，已略過還原以保留新內容".into())
+    }
+}
+
+/// Returns false when another program changed the clipboard, which discards the snapshot.
+/// The caller must hold `acquire_op_lock()`.
+fn restore_clipboard_locked(session_id: Option<u64>) -> Result<bool, String> {
     let cache = {
         let guard = CLIPBOARD_CACHE
             .lock()
@@ -530,53 +522,34 @@ pub fn restore_clipboard_for_session(session_id: Option<u64>) -> Result<(), Stri
 
     let Some(cache) = cache else {
         println!("[clipboard] Nothing cached to restore");
-        return Ok(());
+        return Ok(true);
     };
 
     if !cache.modified_by_app || matches!(cache.contents, ClipboardContents::Unsupported { .. }) {
         discard_cache_for_session(cache.session_id)?;
         println!("[clipboard] No temporary clipboard data to restore");
-        return Ok(());
+        return Ok(true);
     }
 
     #[cfg(target_os = "windows")]
-    enum RestoreAttempt {
-        Restored,
-        ClipboardChanged,
-    }
-    #[cfg(target_os = "windows")]
-    let attempt = win32::with_open(|| {
+    let restored = win32::with_open(|| {
         if win32::sequence_number() != cache.expected_sequence {
-            return Ok(RestoreAttempt::ClipboardChanged);
+            return Ok(false);
         }
-        match &cache.contents {
-            ClipboardContents::Empty => unsafe {
-                windows::Win32::System::DataExchange::EmptyClipboard()
-                    .map_err(|error| format!("EmptyClipboard failed while restoring: {error}"))
-            },
-            ClipboardContents::UnicodeText(text) => win32::write_text(text),
-            ClipboardContents::Unsupported { .. } => Ok(()),
-        }?;
-        Ok(RestoreAttempt::Restored)
+        win32::write_contents(&cache.contents)?;
+        Ok(true)
     })?;
-
-    #[cfg(target_os = "windows")]
-    if matches!(attempt, RestoreAttempt::ClipboardChanged) {
-        discard_cache_for_session(cache.session_id)?;
-        return Err("剪貼簿已由其他程式更新，已略過還原以保留新內容".into());
-    }
+    #[cfg(not(target_os = "windows"))]
+    let restored = true;
 
     discard_cache_for_session(cache.session_id)?;
-    println!(
-        "[clipboard] Restored session {} clipboard",
-        cache.session_id
-    );
-    Ok(())
-}
-
-/// Legacy wrapper that consumes the active one-shot cache.
-pub fn restore_clipboard() -> Result<(), String> {
-    restore_clipboard_for_session(None)
+    if restored {
+        println!(
+            "[clipboard] Restored session {} clipboard",
+            cache.session_id
+        );
+    }
+    Ok(restored)
 }
 
 /// Returns the session currently owning the temporary clipboard cache.

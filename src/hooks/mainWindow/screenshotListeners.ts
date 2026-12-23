@@ -136,18 +136,11 @@ export async function registerScreenshotListeners({
         setTimeout(() => setStatusMsg(t("status.readyHoldHotkey")), 2000);
         return;
       }
-      if (
-        store.llmProvider !== "ollama" &&
-        store.llmProvider !== "llamaCpp" &&
-        store.llmProvider !== "lmStudio"
-      ) {
-        const hasLlmKey = await mainWindowService.hasLlmApiKey().catch(() => false);
-        if (!hasLlmKey) {
-          screenshotRequestId = "";
-          setSttError(t("error.llmApiKeyRequired"));
-          setStatusMsg(t("status.screenshotNeedsLlmApiKey"));
-          return;
-        }
+      if (!(await mainWindowService.hasLlmApiKey(store.llmProvider).catch(() => false))) {
+        screenshotRequestId = "";
+        setSttError(t("error.llmApiKeyRequired"));
+        setStatusMsg(t("status.screenshotNeedsLlmApiKey"));
+        return;
       }
       setStatusMsg(t("status.screenshotCapturing"));
       try {

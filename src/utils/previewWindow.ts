@@ -51,8 +51,8 @@ export const emitPreviewSession = async (payload: PreviewSessionPayload) => {
   await emit("neuropen://preview-session", payload);
 };
 
-export const emitPreviewStaticOutput = async (text: string) => {
-  await emit("neuropen://preview-static-output", { text });
+export const emitPreviewStaticOutput = async (text: string, truncated = false) => {
+  await emit("neuropen://preview-static-output", { text, truncated });
 };
 
 export const openAssistantDialog = async (requestId?: string) => {

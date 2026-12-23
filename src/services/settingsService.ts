@@ -35,7 +35,6 @@ const SETTINGS_COMMANDS = {
   installLocalSttModel: "install_local_stt_model",
   cancelLocalSttDownload: "cancel_local_stt_download",
   deleteLocalSttModel: "delete_local_stt_model",
-  selectLocalSttModel: "select_local_stt_model",
   listLocalTtsModels: "list_local_tts_models",
   installLocalTtsModel: "install_local_tts_model",
   cancelLocalTtsDownload: "cancel_local_tts_download",
@@ -46,12 +45,13 @@ const SETTINGS_COMMANDS = {
 
 export const settingsService = {
   getSttCapabilities: () => invoke<SttCapabilities>(SETTINGS_COMMANDS.getSttCapabilities),
-  hasApiKey: () => invoke<boolean>(SETTINGS_COMMANDS.hasApiKey),
+  hasApiKey: (provider: LlmProvider) => invoke<boolean>(SETTINGS_COMMANDS.hasApiKey, { provider }),
   hasSttApiKey: () => invoke<boolean>(SETTINGS_COMMANDS.hasSttApiKey),
   listAudioDevices: () => invoke<string[]>(SETTINGS_COMMANDS.listAudioDevices),
   getLaunchOnStartup: () => invoke<boolean>(SETTINGS_COMMANDS.getLaunchOnStartup),
   getRegisteredHotkeys: () => invoke<RegisteredHotkeys>(SETTINGS_COMMANDS.getRegisteredHotkeys),
-  setApiKey: (key: string) => invoke<void>(SETTINGS_COMMANDS.setApiKey, { key }),
+  setApiKey: (provider: LlmProvider, key: string) =>
+    invoke<void>(SETTINGS_COMMANDS.setApiKey, { provider, key }),
   setSttApiKey: (key: string) => invoke<void>(SETTINGS_COMMANDS.setSttApiKey, { key }),
   changeHotkey: (hotkeyStr: string) => invoke<void>(SETTINGS_COMMANDS.changeHotkey, { hotkeyStr }),
   changeScreenshotHotkey: (hotkeyStr: string) =>
@@ -70,7 +70,6 @@ export const settingsService = {
   installLocalSttModel: (modelId: string) => invoke<void>(SETTINGS_COMMANDS.installLocalSttModel, { modelId }),
   cancelLocalSttDownload: () => invoke<void>(SETTINGS_COMMANDS.cancelLocalSttDownload),
   deleteLocalSttModel: (modelId: string) => invoke<void>(SETTINGS_COMMANDS.deleteLocalSttModel, { modelId }),
-  selectLocalSttModel: (modelId: string) => invoke<string>(SETTINGS_COMMANDS.selectLocalSttModel, { modelId }),
   listLocalTtsModels: () => invoke<LocalTtsModel[]>(SETTINGS_COMMANDS.listLocalTtsModels),
   installLocalTtsModel: (modelId: string) => invoke<void>(SETTINGS_COMMANDS.installLocalTtsModel, { modelId }),
   cancelLocalTtsDownload: () => invoke<void>(SETTINGS_COMMANDS.cancelLocalTtsDownload),

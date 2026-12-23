@@ -14,7 +14,6 @@ pub struct LocalSttModel {
     pub download_url: String,
     pub file_name: String,
     pub installed: bool,
-    pub active: bool,
     pub model_path: String,
     pub engine: String,
 }
@@ -267,10 +266,6 @@ fn local_models_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn active_model_file_path() -> Result<PathBuf, String> {
-    Ok(neuropen_dir()?.join("active_local_stt_model"))
-}
-
 fn install_root_path(entry: &LocalSttCatalogEntry) -> Result<PathBuf, String> {
     let base = local_models_dir()?;
     Ok(match entry.install {
@@ -318,30 +313,6 @@ fn is_entry_installed(entry: &LocalSttCatalogEntry) -> Result<bool, String> {
     }
 }
 
-fn read_active_model_id() -> Option<String> {
-    let path = active_model_file_path().ok()?;
-    let content = std::fs::read_to_string(path).ok()?;
-    let model_id = content.trim().to_string();
-    if model_id.is_empty() {
-        None
-    } else {
-        Some(model_id)
-    }
-}
-
-fn write_active_model_id(model_id: Option<&str>) -> Result<(), String> {
-    let path = active_model_file_path()?;
-    match model_id {
-        Some(id) if !id.is_empty() => {
-            std::fs::write(path, id).map_err(|e| format!("Failed to save active model: {e}"))?
-        }
-        _ => {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn catalog_entry_by_id(model_id: &str) -> Option<&'static LocalSttCatalogEntry> {
     LOCAL_STT_CATALOG.iter().find(|entry| entry.id == model_id)
 }
@@ -369,7 +340,6 @@ pub(crate) fn install_artifacts(
 }
 
 pub(crate) fn list_local_stt_models() -> Result<Vec<LocalSttModel>, String> {
-    let active_model_id = read_active_model_id();
     LOCAL_STT_CATALOG
         .iter()
         .map(|entry| {
@@ -384,7 +354,6 @@ pub(crate) fn list_local_stt_models() -> Result<Vec<LocalSttModel>, String> {
                 download_url: primary_download_url(entry).to_string(),
                 file_name: primary_file_name(entry).to_string(),
                 installed,
-                active: installed && active_model_id.as_deref() == Some(entry.id),
                 model_path: install_path.to_string_lossy().to_string(),
                 engine: entry.engine.to_string(),
             })
@@ -410,21 +379,7 @@ pub(crate) fn delete_local_stt_model(model_id: String) -> Result<(), String> {
             }
         }
     }
-    if read_active_model_id().as_deref() == Some(entry.id) {
-        write_active_model_id(None)?;
-    }
     Ok(())
-}
-
-pub(crate) fn select_local_stt_model(model_id: String) -> Result<String, String> {
-    let entry = catalog_entry_by_id(&model_id)
-        .ok_or_else(|| format!("Unknown local STT model id: {model_id}"))?;
-    let target_path = install_root_path(entry)?;
-    if !is_entry_installed(entry)? {
-        return Err("模型尚未安裝，請先安裝後再選擇。".into());
-    }
-    write_active_model_id(Some(entry.id))?;
-    Ok(target_path.to_string_lossy().to_string())
 }
 
 #[cfg(test)]

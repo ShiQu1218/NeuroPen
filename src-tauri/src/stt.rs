@@ -10,11 +10,13 @@
 //!     `stt://error`         — transcription failed
 
 use crate::audio_capture::{self, CaptureHandle, TARGET_SAMPLE_RATE};
-use futures_util::StreamExt;
+use crate::llm::{LlmProvider, HTTP_CLIENT};
+use crate::model_download::{DownloadArtifact, ModelDownload};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::Emitter;
 
 mod api_keys;
@@ -31,7 +33,6 @@ pub enum SttEngine {
     SenseVoice,
     Moonshine,
     Qwen3Asr,
-    Parakeet,
 }
 
 /// Runtime capabilities — which engines are compiled in.
@@ -43,7 +44,6 @@ pub struct SttCapabilities {
     pub sensevoice_available: bool,
     pub moonshine_available: bool,
     pub qwen3_asr_available: bool,
-    pub parakeet_available: bool,
 }
 
 pub fn get_capabilities() -> SttCapabilities {
@@ -53,7 +53,6 @@ pub fn get_capabilities() -> SttCapabilities {
         sensevoice_available: true,
         moonshine_available: true,
         qwen3_asr_available: true,
-        parakeet_available: has_external_engine_command("NEUROPEN_PARAKEET_CMD"),
     }
 }
 
@@ -62,26 +61,10 @@ pub use models::LocalSttModel;
 /// Global recording handle — only one recording at a time.
 static CAPTURE: Mutex<Option<CaptureHandle>> = Mutex::new(None);
 
-// ── Streaming STT state ─────────────────────────────────────────────────
-use std::sync::atomic::{AtomicBool, Ordering};
-static STREAMING_ACTIVE: AtomicBool = AtomicBool::new(false);
-static STREAMING_STOP: AtomicBool = AtomicBool::new(false);
-/// Samples drained by stop_recording that the streaming task still needs.
-static STREAMING_FINAL_SAMPLES: Mutex<Option<Vec<f32>>> = Mutex::new(None);
-/// A transcription owns the capture lifecycle until its final event has been emitted.
-/// This prevents a new recording from reusing global streaming buffers while the
-/// previous session is still finalizing.
+/// A transcription owns the capture lifecycle until its final event has been emitted,
+/// so a new recording cannot start while the previous one is still finalizing.
 static TRANSCRIPTION_ACTIVE: AtomicBool = AtomicBool::new(false);
-static MODEL_DOWNLOAD_ACTIVE: AtomicBool = AtomicBool::new(false);
-static MODEL_DOWNLOAD_CANCEL: AtomicBool = AtomicBool::new(false);
-
-struct StreamingSessionGuard;
-
-impl Drop for StreamingSessionGuard {
-    fn drop(&mut self) {
-        release_streaming_session();
-    }
-}
+static MODEL_DOWNLOAD: ModelDownload = ModelDownload::new("stt://model-download-progress");
 
 struct TranscriptionGuard;
 
@@ -91,38 +74,15 @@ impl Drop for TranscriptionGuard {
     }
 }
 
-fn claim_streaming_session(
-    streaming_active: &AtomicBool,
-    transcription_active: &AtomicBool,
-) -> Result<(), &'static str> {
-    streaming_active
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .map_err(|_| "Streaming already active")?;
-
-    if transcription_active
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        streaming_active.store(false, Ordering::SeqCst);
-        return Err("Previous transcription is still processing");
-    }
-
-    Ok(())
-}
-
-fn claim_non_streaming_transcription(transcription_active: &AtomicBool) -> bool {
+fn claim_transcription(transcription_active: &AtomicBool) -> bool {
     transcription_active
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
 }
 
-fn release_streaming_session() {
-    if let Ok(mut final_samples) = STREAMING_FINAL_SAMPLES.lock() {
-        *final_samples = None;
-    }
-    STREAMING_STOP.store(false, Ordering::SeqCst);
-    STREAMING_ACTIVE.store(false, Ordering::SeqCst);
-    TRANSCRIPTION_ACTIVE.store(false, Ordering::SeqCst);
+/// Returns true while a finished recording is still being transcribed.
+pub fn is_transcribing() -> bool {
+    TRANSCRIPTION_ACTIVE.load(Ordering::SeqCst)
 }
 
 struct LocalWhisperContextCache {
@@ -143,12 +103,6 @@ fn neuropen_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn has_external_engine_command(env_key: &str) -> bool {
-    std::env::var(env_key)
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false)
-}
-
 pub fn list_local_stt_models() -> Result<Vec<LocalSttModel>, String> {
     models::list_local_stt_models()
 }
@@ -159,139 +113,17 @@ pub async fn install_local_stt_model(
 ) -> Result<LocalSttModel, String> {
     let entry = models::catalog_entry_by_id(&model_id)
         .ok_or_else(|| format!("Unknown local STT model id: {model_id}"))?;
-    let install_artifacts = models::install_artifacts(entry)?;
-    let already_installed = install_artifacts
-        .iter()
-        .all(|artifact| artifact.path.is_file());
-    if !already_installed {
-        if MODEL_DOWNLOAD_ACTIVE.swap(true, Ordering::SeqCst) {
-            return Err("Another model download is in progress".to_string());
-        }
-        MODEL_DOWNLOAD_CANCEL.store(false, Ordering::SeqCst);
-        let client = reqwest::Client::new();
-        let download_result: Result<(), String> = async {
-            let mut downloaded: u64 = install_artifacts
-                .iter()
-                .filter_map(|artifact| artifact.path.metadata().ok().map(|meta| meta.len()))
-                .sum();
-            let mut total_bytes: Option<u64> = None;
-            let _ = app.emit(
-                "stt://model-download-progress",
-                serde_json::json!({
-                    "modelId": model_id,
-                    "status": "start",
-                    "downloadedBytes": downloaded,
-                    "totalBytes": total_bytes,
-                    "progressPct": 0.0f64,
-                }),
-            );
-
-            for artifact in &install_artifacts {
-                if artifact.path.is_file() {
-                    continue;
-                }
-
-                if let Some(parent) = artifact.path.parent() {
-                    tokio::fs::create_dir_all(parent)
-                        .await
-                        .map_err(|e| format!("Failed to create model directory: {e}"))?;
-                }
-
-                let response = client
-                    .get(artifact.download_url)
-                    .send()
-                    .await
-                    .map_err(|e| format!("Failed to download model artifact: {e}"))?;
-                let status = response.status();
-                if !status.is_success() {
-                    return Err(format!("Download failed with status {status}"));
-                }
-
-                total_bytes = match (total_bytes, response.content_length()) {
-                    (Some(total), Some(content_len)) => Some(total + content_len),
-                    (Some(total), None) => Some(total),
-                    (None, Some(content_len)) => Some(downloaded + content_len),
-                    (None, None) => None,
-                };
-
-                let file_name = artifact
-                    .path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("artifact");
-                let temp_path = artifact
-                    .path
-                    .with_file_name(format!("{file_name}.download"));
-                let mut file = tokio::fs::File::create(&temp_path)
-                    .await
-                    .map_err(|e| format!("Failed to create model file: {e}"))?;
-                let mut stream = response.bytes_stream();
-
-                while let Some(chunk) = stream.next().await {
-                    if MODEL_DOWNLOAD_CANCEL.load(Ordering::SeqCst) {
-                        let _ = tokio::fs::remove_file(&temp_path).await;
-                        let _ = app.emit(
-                            "stt://model-download-progress",
-                            serde_json::json!({
-                                "modelId": model_id,
-                                "status": "cancelled",
-                                "downloadedBytes": downloaded,
-                                "totalBytes": total_bytes,
-                                "progressPct": 0.0f64,
-                            }),
-                        );
-                        return Err("Model download cancelled".to_string());
-                    }
-                    let bytes = chunk.map_err(|e| format!("Failed to read download chunk: {e}"))?;
-                    tokio::io::AsyncWriteExt::write_all(&mut file, &bytes)
-                        .await
-                        .map_err(|e| format!("Failed to write model file: {e}"))?;
-                    downloaded += bytes.len() as u64;
-                    let progress_pct = total_bytes
-                        .filter(|total| *total > 0)
-                        .map(|total| ((downloaded as f64 / total as f64) * 100.0).min(100.0))
-                        .unwrap_or(0.0);
-                    let _ = app.emit(
-                        "stt://model-download-progress",
-                        serde_json::json!({
-                            "modelId": model_id,
-                            "status": "downloading",
-                            "downloadedBytes": downloaded,
-                            "totalBytes": total_bytes,
-                            "progressPct": progress_pct,
-                        }),
-                    );
-                }
-
-                tokio::fs::rename(&temp_path, &artifact.path)
-                    .await
-                    .map_err(|e| format!("Failed to finalize model file: {e}"))?;
-            }
-
-            let _ = app.emit(
-                "stt://model-download-progress",
-                serde_json::json!({
-                    "modelId": model_id,
-                    "status": "done",
-                    "downloadedBytes": downloaded,
-                    "totalBytes": total_bytes,
-                    "progressPct": 100.0f64,
-                }),
-            );
-            Ok(())
-        }
-        .await;
-        MODEL_DOWNLOAD_ACTIVE.store(false, Ordering::SeqCst);
-        if let Err(err) = download_result {
-            let _ = app.emit(
-                "stt://model-download-progress",
-                serde_json::json!({
-                    "modelId": model_id,
-                    "status": "error",
-                }),
-            );
-            return Err(err);
-        }
+    let artifacts: Vec<DownloadArtifact> = models::install_artifacts(entry)?
+        .into_iter()
+        .map(|artifact| DownloadArtifact {
+            path: artifact.path,
+            url: artifact.download_url.to_string(),
+        })
+        .collect();
+    if !artifacts.iter().all(|artifact| artifact.path.is_file()) {
+        MODEL_DOWNLOAD
+            .run(&app, &model_id, &artifacts, async { Ok(()) })
+            .await?;
     }
 
     models::list_local_stt_models()?
@@ -301,28 +133,19 @@ pub async fn install_local_stt_model(
 }
 
 pub fn cancel_local_stt_download() -> bool {
-    if MODEL_DOWNLOAD_ACTIVE.load(Ordering::SeqCst) {
-        MODEL_DOWNLOAD_CANCEL.store(true, Ordering::SeqCst);
-        true
-    } else {
-        false
-    }
+    MODEL_DOWNLOAD.cancel()
 }
 
 pub fn delete_local_stt_model(model_id: String) -> Result<(), String> {
     models::delete_local_stt_model(model_id)
 }
 
-pub fn select_local_stt_model(model_id: String) -> Result<String, String> {
-    models::select_local_stt_model(model_id)
+pub fn set_api_key(provider: &LlmProvider, key: String) -> Result<(), String> {
+    api_keys::set_api_key(provider, key)
 }
 
-pub fn set_api_key(key: String) -> Result<(), String> {
-    api_keys::set_api_key(key)
-}
-
-pub fn has_api_key() -> bool {
-    api_keys::has_api_key()
+pub fn has_api_key(provider: &LlmProvider) -> bool {
+    api_keys::has_api_key(provider)
 }
 
 pub fn set_stt_api_key(key: String) -> Result<(), String> {
@@ -337,8 +160,8 @@ pub(crate) fn get_stt_api_key() -> Result<String, String> {
     api_keys::get_stt_api_key()
 }
 
-pub(crate) fn get_api_key() -> Result<String, String> {
-    api_keys::get_api_key()
+pub(crate) fn get_api_key(provider: &LlmProvider) -> Result<String, String> {
+    api_keys::get_api_key(provider)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -354,7 +177,7 @@ pub struct SttError {
 /// Starts microphone capture.
 /// Emits `stt://start` immediately.
 pub fn start_recording(app: tauri::AppHandle) -> Result<(), String> {
-    if TRANSCRIPTION_ACTIVE.load(Ordering::SeqCst) || STREAMING_ACTIVE.load(Ordering::SeqCst) {
+    if is_transcribing() {
         return Err("Previous transcription is still processing".into());
     }
 
@@ -364,7 +187,7 @@ pub fn start_recording(app: tauri::AppHandle) -> Result<(), String> {
         let mut guard = CAPTURE.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
         // Recheck after acquiring the capture lock. A previous recording may
         // have claimed its final-transcription lease while this call waited.
-        if TRANSCRIPTION_ACTIVE.load(Ordering::SeqCst) || STREAMING_ACTIVE.load(Ordering::SeqCst) {
+        if is_transcribing() {
             return Err("Previous transcription is still processing".into());
         }
         if guard.is_some() {
@@ -381,155 +204,10 @@ pub fn start_recording(app: tauri::AppHandle) -> Result<(), String> {
 /// Discard a buffered recording without transcribing or sending its audio.
 pub fn cancel_recording(app: tauri::AppHandle) -> Result<(), String> {
     let mut guard = CAPTURE.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-    // Streaming has already submitted chunks; this command only discards audio
-    // captured by the buffered recording workflow used by the main window.
-    if STREAMING_ACTIVE.load(Ordering::SeqCst) {
-        return Err("Cannot discard a streaming transcription".into());
-    }
     if let Some(handle) = guard.take() {
         handle.stop();
         let _ = app.emit("stt://stop", ());
     }
-    Ok(())
-}
-
-/// Start streaming partial transcription while recording.
-/// Spawns a background task that periodically drains audio chunks, transcribes,
-/// and emits `stt://partial` events for real-time feedback.
-pub fn start_streaming_stt(
-    app: tauri::AppHandle,
-    engine: SttEngine,
-    model_path: String,
-    stt_language: String,
-) -> Result<(), String> {
-    {
-        // Keep capture validation, lease acquisition, and buffer initialization
-        // together. Otherwise stop_recording can remove CAPTURE after validation
-        // but before STREAMING_ACTIVE is claimed.
-        let guard = CAPTURE.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
-        if !guard.as_ref().is_some_and(CaptureHandle::is_recording) {
-            return Err("Not recording".into());
-        }
-
-        claim_streaming_session(&STREAMING_ACTIVE, &TRANSCRIPTION_ACTIVE)
-            .map_err(str::to_string)?;
-        STREAMING_STOP.store(false, Ordering::SeqCst);
-        if let Err(error) = STREAMING_FINAL_SAMPLES
-            .lock()
-            .map(|mut final_samples| *final_samples = None)
-        {
-            release_streaming_session();
-            return Err(format!("Streaming buffer lock poisoned: {error}"));
-        }
-    }
-
-    let api_key = if engine == SttEngine::OpenAi {
-        get_stt_api_key().ok()
-    } else {
-        None
-    };
-
-    tauri::async_runtime::spawn(async move {
-        let _session_guard = StreamingSessionGuard;
-        let mut accumulated: Vec<f32> = Vec::new();
-        let interval = std::time::Duration::from_millis(2000);
-
-        loop {
-            tokio::time::sleep(interval).await;
-
-            // Check stop signal first
-            if STREAMING_STOP.load(Ordering::SeqCst) {
-                break;
-            }
-
-            // Drain available audio from capture
-            let mut chunk = Vec::new();
-            if let Ok(guard) = CAPTURE.lock() {
-                if let Some(ref handle) = *guard {
-                    handle.drain_samples(&mut chunk);
-                }
-            }
-            accumulated.extend_from_slice(&chunk);
-
-            // Transcribe accumulated audio for partial result (need >0.5s of audio)
-            let min_samples = TARGET_SAMPLE_RATE as usize / 2;
-            if accumulated.len() > min_samples {
-                let result = transcribe_by_engine(
-                    &engine,
-                    api_key.as_deref(),
-                    &model_path,
-                    &accumulated,
-                    &stt_language,
-                )
-                .await;
-                if let Ok(raw_text) = result {
-                    let text = sanitize_transcript_text(&raw_text);
-                    if !text.is_empty() {
-                        let _ = app.emit("stt://partial", SttResult { text });
-                    }
-                }
-            }
-        }
-
-        // ── Finalization: pick up any remaining samples from stop_recording ──
-        if let Ok(mut guard) = STREAMING_FINAL_SAMPLES.lock() {
-            if let Some(final_samples) = guard.take() {
-                accumulated.extend_from_slice(&final_samples);
-            }
-        }
-
-        if !accumulated.is_empty() {
-            let stt_start = std::time::Instant::now();
-            let duration_secs = accumulated.len() as f32 / TARGET_SAMPLE_RATE as f32;
-            if is_effective_silence(&accumulated) {
-                println!("[stt] Effective silence detected in streaming finalization; skipping transcript");
-                let _ = app.emit(
-                    "stt://final",
-                    SttResult {
-                        text: String::new(),
-                    },
-                );
-                return;
-            }
-            let result = transcribe_by_engine(
-                &engine,
-                api_key.as_deref(),
-                &model_path,
-                &accumulated,
-                &stt_language,
-            )
-            .await;
-            let stt_duration_ms = stt_start.elapsed().as_millis() as u64;
-            match result {
-                Ok(raw_text) => {
-                    let text = sanitize_transcript_text(&raw_text);
-                    let _ = app.emit(
-                        "stt://metrics",
-                        serde_json::json!({
-                            "durationMs": stt_duration_ms,
-                            "audioLengthSecs": duration_secs,
-                        }),
-                    );
-                    let _ = app.emit("stt://final", SttResult { text });
-                }
-                Err(e) => {
-                    eprintln!("[stt] Streaming final transcription error: {e}");
-                    let _ = app.emit("stt://error", SttError { message: e });
-                }
-            }
-        } else {
-            let _ = app.emit(
-                "stt://error",
-                SttError {
-                    message: "No audio captured".into(),
-                },
-            );
-        }
-
-        println!("[stt] Streaming transcription ended");
-    });
-
-    println!("[stt] Streaming partial transcription started");
     Ok(())
 }
 
@@ -543,32 +221,18 @@ pub fn stop_recording(
 ) -> Result<(), String> {
     // Always take and stop the capture handle first, so recording is guaranteed to stop
     // even if the API key is missing or other errors occur.
-    let stop_plan = {
+    let (handle, claimed) = {
         let mut guard = CAPTURE.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
         let handle = guard.take().ok_or("Not recording")?;
-        if STREAMING_ACTIVE.load(Ordering::SeqCst) {
-            Ok((handle, true, None))
-        } else if claim_non_streaming_transcription(&TRANSCRIPTION_ACTIVE) {
-            // Claim before releasing CAPTURE so a new recording cannot begin
-            // between taking this handle and owning its final transcript.
-            Ok((handle, false, Some(TranscriptionGuard)))
-        } else {
-            Err(handle)
-        }
+        // Claim before releasing CAPTURE so a new recording cannot begin
+        // between taking this handle and owning its final transcript.
+        (handle, claim_transcription(&TRANSCRIPTION_ACTIVE))
     };
-
-    let (h, streaming_active, non_streaming_lease) = match stop_plan {
-        Ok(plan) => plan,
-        Err(handle) => {
-            handle.stop();
-            return Err("Previous transcription is still processing".into());
-        }
-    };
-
-    // Drain all buffered audio before stopping the stream
-    let mut samples = Vec::new();
-    h.drain_samples(&mut samples);
-    h.stop();
+    let samples = handle.stop();
+    if !claimed {
+        return Err("Previous transcription is still processing".into());
+    }
+    let transcription_guard = TranscriptionGuard;
 
     let _ = app.emit("stt://stop", ());
     println!(
@@ -576,22 +240,6 @@ pub fn stop_recording(
         samples.len()
     );
 
-    // If streaming STT is active, hand off remaining samples and signal stop
-    if streaming_active {
-        if let Err(error) = STREAMING_FINAL_SAMPLES
-            .lock()
-            .map(|mut guard| *guard = Some(samples))
-        {
-            // The streaming task must still be allowed to release its lease.
-            STREAMING_STOP.store(true, Ordering::SeqCst);
-            return Err(format!("Streaming buffer lock poisoned: {error}"));
-        }
-        STREAMING_STOP.store(true, Ordering::SeqCst);
-        println!("[stt] Signaled streaming task to finalize");
-        return Ok(());
-    }
-
-    // ── Non-streaming path (original behavior) ──────────────────────────
     if samples.is_empty() {
         let _ = app.emit(
             "stt://error",
@@ -631,7 +279,7 @@ pub fn stop_recording(
     // Spawn async task to transcribe
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
-        let _transcription_guard = non_streaming_lease;
+        let _transcription_guard = transcription_guard;
         let stt_start = std::time::Instant::now();
         let result = transcribe_by_engine(
             &engine,
@@ -649,7 +297,7 @@ pub fn stop_recording(
                 let text = sanitize_transcript_text(&raw_text);
                 #[cfg(debug_assertions)]
                 if text != raw_text {
-                    println!("[stt] Deduped transcript: {:?}", text);
+                    println!("[stt] Sanitized transcript: {:?}", text);
                 }
                 // Feature 13: emit STT duration metric
                 let _ = app_clone.emit(
@@ -717,20 +365,31 @@ async fn transcribe_by_engine(
         }
         SttEngine::LocalWhisper => transcribe_local(model_path, samples, stt_language).await,
         SttEngine::SenseVoice => {
-            sherpa::transcribe(sherpa::SherpaEngine::SenseVoice, model_path, samples, stt_language)
-                .await
+            sherpa::transcribe(
+                sherpa::SherpaEngine::SenseVoice,
+                model_path,
+                samples,
+                stt_language,
+            )
+            .await
         }
         SttEngine::Moonshine => {
-            sherpa::transcribe(sherpa::SherpaEngine::Moonshine, model_path, samples, stt_language)
-                .await
+            sherpa::transcribe(
+                sherpa::SherpaEngine::Moonshine,
+                model_path,
+                samples,
+                stt_language,
+            )
+            .await
         }
         SttEngine::Qwen3Asr => {
-            sherpa::transcribe(sherpa::SherpaEngine::Qwen3Asr, model_path, samples, stt_language)
-                .await
-        }
-        SttEngine::Parakeet => {
-            transcribe_external_command("Parakeet", "NEUROPEN_PARAKEET_CMD", model_path, samples)
-                .await
+            sherpa::transcribe(
+                sherpa::SherpaEngine::Qwen3Asr,
+                model_path,
+                samples,
+                stt_language,
+            )
+            .await
         }
     }
 }
@@ -825,134 +484,6 @@ async fn transcribe_local(
     .map_err(|e| format!("Blocking task panicked: {e}"))?
 }
 
-fn normalize_template_path(path: &std::path::Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
-/// Validate that a path contains no shell metacharacters that could enable injection.
-/// Allows: alphanumeric, '.', '/', '\', '-', '_', ':', ' ' (spaces are safe when quoted).
-fn validate_shell_safe_path(value: &str, field_name: &str) -> Result<(), String> {
-    if value.chars().any(|c| {
-        matches!(
-            c,
-            '&' | '|'
-                | ';'
-                | '`'
-                | '$'
-                | '!'
-                | '"'
-                | '\''
-                | '<'
-                | '>'
-                | '('
-                | ')'
-                | '{'
-                | '}'
-                | '\n'
-                | '\r'
-        )
-    }) {
-        return Err(format!("{field_name} 包含不安全的字元，請移除特殊符號。"));
-    }
-    Ok(())
-}
-
-async fn transcribe_external_command(
-    engine_name: &str,
-    env_key: &str,
-    model_path: &str,
-    samples: &[f32],
-) -> Result<String, String> {
-    let template = std::env::var(env_key).map_err(|_| {
-        format!(
-            "{engine_name} 引擎尚未設定。請先設定環境變數 {env_key}，例如：python run_{engine_name}.py --audio {{audio_quoted}}"
-        )
-    })?;
-    if template.trim().is_empty() {
-        return Err(format!("{engine_name} 指令為空，請重新設定 {env_key}。"));
-    }
-
-    // Validate model_path before interpolation to prevent shell injection.
-    let model_raw = model_path.trim().to_string();
-    if !model_raw.is_empty() {
-        validate_shell_safe_path(&model_raw, "模型路徑")?;
-    }
-
-    let temp_dir = neuropen_dir()?.join("temp");
-    if !temp_dir.exists() {
-        std::fs::create_dir_all(&temp_dir)
-            .map_err(|e| format!("Failed to create temp dir: {e}"))?;
-    }
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let wav_path = temp_dir.join(format!("{}_{}.wav", engine_name.to_lowercase(), ts));
-    let wav_data = encode_wav(samples);
-    std::fs::write(&wav_path, wav_data).map_err(|e| format!("Failed to write temp wav: {e}"))?;
-
-    let audio_raw = normalize_template_path(&wav_path);
-    // Validate audio path too (it's generated by us, but defense in depth).
-    validate_shell_safe_path(&audio_raw, "音訊路徑")?;
-
-    let audio_quoted = format!("\"{audio_raw}\"");
-    let model_quoted = if model_raw.is_empty() {
-        String::new()
-    } else {
-        format!("\"{}\"", model_raw.replace('\\', "/"))
-    };
-    let cmdline = template
-        .replace("{audio_quoted}", &audio_quoted)
-        .replace("{audio}", &audio_raw)
-        .replace("{model_quoted}", &model_quoted)
-        .replace("{model}", &model_raw);
-
-    let output = tokio::task::spawn_blocking(move || {
-        #[cfg(target_os = "windows")]
-        {
-            std::process::Command::new("cmd")
-                .args(["/C", &cmdline])
-                .output()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            std::process::Command::new("sh")
-                .args(["-lc", &cmdline])
-                .output()
-        }
-    })
-    .await
-    .map_err(|e| format!("{engine_name} command panicked: {e}"))?
-    .map_err(|e| format!("{engine_name} command failed: {e}"))?;
-
-    let _ = std::fs::remove_file(&wav_path);
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("{engine_name} command exited with status {}", output.status)
-        } else {
-            format!("{engine_name} command error: {stderr}")
-        });
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if stdout.is_empty() {
-        return Err(format!("{engine_name} command returned empty transcript."));
-    }
-    Ok(stdout)
-}
-
-/// Preserve the model transcript verbatim apart from outer whitespace.
-///
-/// Repetition alone is not evidence of a hallucination: it is common in natural
-/// speech (for example `謝謝`, `拜拜`, and deliberate repeated phrases). The API
-/// path already filters segments using model confidence, which is a safer signal
-/// than deleting text based only on its characters.
-fn deduplicate_transcript(text: &str) -> String {
-    text.trim().to_string()
-}
-
 fn estimate_audio_levels(samples: &[f32]) -> (f32, f32) {
     if samples.is_empty() {
         return (0.0, 0.0);
@@ -978,35 +509,24 @@ fn is_effective_silence(samples: &[f32]) -> bool {
     rms < 0.0025 && peak < 0.015
 }
 
+/// Drops transcripts that are nothing but a short bracketed credit or sign-off, which speech
+/// models hallucinate on near-silent audio. Any other text is what the user said and is kept.
 fn sanitize_transcript_text(text: &str) -> String {
-    let deduped = deduplicate_transcript(text);
-    let trimmed = deduped.trim();
-    if trimmed.is_empty() {
-        return String::new();
+    let trimmed = text.trim();
+    let inner =
+        trimmed.trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')') || c.is_whitespace());
+    let fully_bracketed = trimmed.starts_with(['[', '(']) && trimmed.ends_with([']', ')']);
+    let is_artifact = inner.is_empty()
+        || (fully_bracketed
+            && inner.chars().count() <= 24
+            && ["字幕製作", "字幕组", "CC字幕", "拜拜"]
+                .iter()
+                .any(|marker| inner.contains(marker)));
+    if is_artifact {
+        String::new()
+    } else {
+        trimmed.to_string()
     }
-
-    let normalized = trimmed
-        .trim_matches(|c: char| c == '[' || c == ']' || c == '(' || c == ')' || c.is_whitespace())
-        .trim();
-    if normalized.is_empty() {
-        return String::new();
-    }
-
-    if normalized.contains("字幕製作")
-        || normalized.contains("字幕组")
-        || normalized.contains("CC字幕")
-    {
-        return String::new();
-    }
-
-    if (trimmed.starts_with('[') || trimmed.starts_with('('))
-        && normalized.chars().count() <= 16
-        && normalized.contains("拜拜")
-    {
-        return String::new();
-    }
-
-    normalized.to_string()
 }
 
 /// Encode f32 PCM samples as a WAV file in memory (16kHz mono 16-bit).
@@ -1095,6 +615,9 @@ fn parse_openai_transcription_response(body: &str) -> Result<String, String> {
         .ok_or_else(|| format!("Unexpected response format: {body}"))
 }
 
+/// The API rejects uploads above 25 MB (about 13 minutes of 16 kHz WAV audio).
+const OPENAI_SEGMENT_SECONDS: (usize, usize) = (540, 600);
+
 /// Call the OpenAI transcription API for one final transcript.
 async fn transcribe_openai(
     api_key: &str,
@@ -1103,6 +626,20 @@ async fn transcribe_openai(
     stt_language: &str,
 ) -> Result<String, String> {
     let model = normalize_openai_stt_model(model)?;
+    let mut transcript = String::new();
+    for segment in sherpa::split_segments(samples, OPENAI_SEGMENT_SECONDS) {
+        let text = transcribe_openai_segment(api_key, model, segment, stt_language).await?;
+        sherpa::append_segment_text(&mut transcript, text.trim());
+    }
+    Ok(transcript)
+}
+
+async fn transcribe_openai_segment(
+    api_key: &str,
+    model: &str,
+    samples: &[f32],
+    stt_language: &str,
+) -> Result<String, String> {
     let wav_data = encode_wav(samples);
 
     println!(
@@ -1123,9 +660,10 @@ async fn transcribe_openai(
         form = form.text(openai_language_field(model), language.to_string());
     }
 
-    let client = reqwest::Client::new();
-    let resp = client
+    let audio_seconds = samples.len() as u64 / TARGET_SAMPLE_RATE as u64;
+    let resp = HTTP_CLIENT
         .post("https://api.openai.com/v1/audio/transcriptions")
+        .timeout(Duration::from_secs(60 + audio_seconds / 5))
         .header("Authorization", format!("Bearer {api_key}"))
         .multipart(form)
         .send()
@@ -1142,12 +680,6 @@ async fn transcribe_openai(
         return Err(format!("OpenAI transcription error ({}): {}", status, body));
     }
 
-    #[cfg(debug_assertions)]
-    println!(
-        "[stt] OpenAI transcription raw response: {}",
-        &body[..body.len().min(500)]
-    );
-
     parse_openai_transcription_response(&body)
 }
 
@@ -1156,98 +688,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_dedup_exact_repeat() {
-        assert_eq!(deduplicate_transcript("12341234"), "12341234");
-    }
-
-    #[test]
-    fn test_dedup_with_space() {
-        assert_eq!(deduplicate_transcript("1234 1234"), "1234 1234");
-    }
-
-    #[test]
-    fn test_dedup_chinese() {
-        assert_eq!(deduplicate_transcript("你好你好"), "你好你好");
-    }
-
-    #[test]
-    fn test_dedup_with_punctuation() {
-        assert_eq!(deduplicate_transcript("1234，1234"), "1234，1234");
-    }
-
-    #[test]
-    fn test_dedup_trailing_period() {
-        assert_eq!(deduplicate_transcript("1234。1234。"), "1234。1234。");
-    }
-
-    #[test]
-    fn test_dedup_triple_repeat() {
-        assert_eq!(deduplicate_transcript("abcabcabc"), "abcabcabc");
-    }
-
-    #[test]
-    fn test_dedup_no_repeat() {
-        assert_eq!(deduplicate_transcript("hello world"), "hello world");
-    }
-
-    #[test]
-    fn test_dedup_single_char() {
-        assert_eq!(deduplicate_transcript("a"), "a");
-    }
-
-    #[test]
-    fn test_dedup_empty() {
-        assert_eq!(deduplicate_transcript(""), "");
-    }
-
-    #[test]
-    fn test_dedup_chinese_sentence() {
-        assert_eq!(
-            deduplicate_transcript("今天天氣很好，今天天氣很好"),
-            "今天天氣很好，今天天氣很好"
-        );
-    }
-
-    #[test]
-    fn test_dedup_preserves_short_repeated_words() {
-        assert_eq!(deduplicate_transcript("謝謝 謝謝"), "謝謝 謝謝");
-        assert_eq!(deduplicate_transcript("拜拜"), "拜拜");
-    }
-
-    #[test]
-    fn streaming_claim_is_exclusive_until_released() {
-        let streaming = AtomicBool::new(false);
+    fn transcription_claim_is_exclusive_until_finalization() {
         let processing = AtomicBool::new(false);
 
-        assert!(claim_streaming_session(&streaming, &processing).is_ok());
-        assert!(claim_streaming_session(&streaming, &processing).is_err());
-
-        streaming.store(false, Ordering::SeqCst);
-        processing.store(false, Ordering::SeqCst);
-        assert!(claim_streaming_session(&streaming, &processing).is_ok());
-    }
-
-    #[test]
-    fn streaming_claim_rolls_back_when_another_transcription_is_active() {
-        let streaming = AtomicBool::new(false);
-        let processing = AtomicBool::new(true);
-
-        assert_eq!(
-            claim_streaming_session(&streaming, &processing),
-            Err("Previous transcription is still processing")
-        );
-        assert!(!streaming.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn non_streaming_claim_is_exclusive_until_finalization() {
-        let processing = AtomicBool::new(false);
-
-        assert!(claim_non_streaming_transcription(&processing));
-        assert!(!claim_non_streaming_transcription(&processing));
+        assert!(claim_transcription(&processing));
+        assert!(!claim_transcription(&processing));
 
         processing.store(false, Ordering::SeqCst);
-        assert!(claim_non_streaming_transcription(&processing));
+        assert!(claim_transcription(&processing));
     }
 
     #[test]
@@ -1258,6 +706,20 @@ mod tests {
     #[test]
     fn test_sanitize_bracket_bye_hallucination() {
         assert_eq!(sanitize_transcript_text("[拜拜~]"), "");
+    }
+
+    #[test]
+    fn sanitize_keeps_dictated_text_unchanged() {
+        for text in [
+            "我在做字幕製作的工作",
+            "(見附件一)請查收",
+            "請看附件 (第二版)",
+            "拜拜",
+            "謝謝 謝謝",
+        ] {
+            assert_eq!(sanitize_transcript_text(text), text);
+        }
+        assert_eq!(sanitize_transcript_text(" [ ] "), "");
     }
 
     #[test]

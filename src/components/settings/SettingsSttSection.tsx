@@ -379,7 +379,7 @@ export default function SettingsSttSection({
                     <p className="text-xs text-zinc-500">{getLocalizedModelDescription(model)}</p>
                   </div>
                   <div className="flex items-center gap-1">
-                    {model.active && (
+                    {draftSttModelChoice === model.id && (
                       <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] text-blue-700">
                         {t("settings.stt.inUse")}
                       </span>

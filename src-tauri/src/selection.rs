@@ -88,7 +88,7 @@ const UIA_DESCENDANT_SEARCH_MAX_DEPTH: usize = 6;
 const UIA_DESCENDANT_SEARCH_BUDGET_MS: u64 = 15;
 const SELECTION_CANDIDATE_DELAY_MS: u64 = 90;
 const CLIPBOARD_PROBE_DELAY_MS: u64 = 150;
-const CLIPBOARD_PROBE_POLL_MAX_MS: u64 = 80;
+const CLIPBOARD_PROBE_POLL_MAX_MS: u64 = 200;
 const PROBE_CANCEL_DISTANCE_PX: i32 = 20;
 
 fn combine_selection_fragments<'a>(fragments: impl IntoIterator<Item = &'a str>) -> Option<String> {
@@ -587,16 +587,6 @@ fn get_cursor_pos() -> (i32, i32) {
 }
 
 #[cfg(target_os = "windows")]
-pub fn get_cursor_position() -> (i32, i32) {
-    get_cursor_pos()
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn get_cursor_position() -> (i32, i32) {
-    (0, 0)
-}
-
-#[cfg(target_os = "windows")]
 fn is_cursor_over_current_process_window(x: i32, y: i32) -> bool {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -772,6 +762,43 @@ static MOUSE_HOOK_SENDER: std::sync::OnceLock<
     std::sync::Mutex<std::sync::mpsc::Sender<MouseHookEvent>>,
 > = std::sync::OnceLock::new();
 
+/// Counts key presses and clicks made by the user. Undo compares this number to detect
+/// that the text before the cursor may have changed; which key was pressed is not kept.
+static USER_INPUT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn user_input_generation() -> u64 {
+    USER_INPUT_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(target_os = "windows")]
+fn note_user_input() {
+    USER_INPUT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Counts physical key presses. Alt combinations arrive as WM_SYSKEYDOWN and are ignored,
+/// so the undo hotkey itself does not count; neither do keys sent by programs.
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn low_level_keyboard_proc(
+    code: i32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, WM_KEYDOWN,
+    };
+
+    if code >= 0 && wparam.0 as u32 == WM_KEYDOWN {
+        let hook = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let is_injected = hook.flags.0 & LLKHF_INJECTED.0 != 0;
+        // Shift, Ctrl, Alt and Win do not change text on their own.
+        let is_modifier = matches!(hook.vkCode, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5);
+        if !is_injected && !is_modifier {
+            note_user_input();
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn low_level_mouse_proc(
     code: i32,
@@ -779,11 +806,15 @@ unsafe extern "system" fn low_level_mouse_proc(
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        CallNextHookEx, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+        WM_RBUTTONDOWN,
     };
 
     if code >= 0 {
         let message = wparam.0 as u32;
+        if matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+            note_user_input();
+        }
         let kind = match message {
             WM_LBUTTONDOWN => Some(MouseHookEventKind::LeftDown),
             WM_LBUTTONUP => Some(MouseHookEventKind::LeftUp),
@@ -812,12 +843,12 @@ unsafe extern "system" fn low_level_mouse_proc(
 }
 
 #[cfg(target_os = "windows")]
-fn start_mouse_hook_thread(sender: std::sync::mpsc::Sender<MouseHookEvent>) {
+fn start_input_hook_thread(sender: std::sync::mpsc::Sender<MouseHookEvent>) {
     let _ = MOUSE_HOOK_SENDER.set(std::sync::Mutex::new(sender));
     std::thread::spawn(move || {
         use windows::Win32::Foundation::{HINSTANCE, HWND};
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetMessageW, SetWindowsHookExW, MSG, WH_MOUSE_LL,
+            GetMessageW, SetWindowsHookExW, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL,
         };
 
         unsafe {
@@ -830,6 +861,15 @@ fn start_mouse_hook_thread(sender: std::sync::mpsc::Sender<MouseHookEvent>) {
             if hook.is_err() {
                 eprintln!("[selection] Failed to install WH_MOUSE_LL hook: {hook:?}");
                 return;
+            }
+            let hook = SetWindowsHookExW(
+                WH_KEYBOARD_LL,
+                Some(low_level_keyboard_proc),
+                HINSTANCE::default(),
+                0,
+            );
+            if hook.is_err() {
+                eprintln!("[selection] Failed to install WH_KEYBOARD_LL hook: {hook:?}");
             }
 
             let mut msg = MSG::default();
@@ -858,80 +898,39 @@ fn is_chromium_editor_window() -> bool {
     }
 }
 
+/// Returns true while the key is physically or virtually held down.
+#[cfg(target_os = "windows")]
+pub fn is_key_held(virtual_key: i32) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    unsafe { (GetAsyncKeyState(virtual_key) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_key_held(_virtual_key: i32) -> bool {
+    false
+}
+
+/// Returns true if any modifier key (Shift, Ctrl, Alt, Win) is currently held.
+/// Synthetic keys sent while the user holds a physical modifier turn into another
+/// shortcut and can corrupt the user's key state.
+pub fn is_any_modifier_held() -> bool {
+    [0x10, 0x11, 0x12, 0x5B, 0x5C].into_iter().any(is_key_held)
+}
+
 /// Returns true if Ctrl+C is currently held (used to cancel a pending clipboard probe).
 #[cfg(target_os = "windows")]
 fn is_ctrl_c_pressed() -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-    unsafe {
-        let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0; // VK_CONTROL
-        let c = (GetAsyncKeyState(0x43) as u16 & 0x8000) != 0; // VK_C
-        ctrl && c
-    }
+    is_key_held(0x11) && is_key_held(0x43)
 }
 
-/// Returns true if any modifier key (Ctrl, Shift, Alt) is currently held.
-/// Used to defer the clipboard probe — sending synthetic Ctrl+C while the user
-/// holds a physical modifier can corrupt their key state (e.g. Ctrl↑ cancels
-/// their physical Ctrl, so their next "C" keystroke becomes a bare "c").
-#[cfg(target_os = "windows")]
-fn is_any_modifier_held() -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-    unsafe {
-        let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
-        let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0;
-        let alt = (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0;
-        ctrl || shift || alt
-    }
-}
-
-/// Phase 2 clipboard probe: simulate Ctrl+C to read selection from editors whose
-/// UIA tree is inaccessible. Immediately restores the prior clipboard content.
-/// Never creates undo history.
+/// Reads the selection of editors whose UIA tree is inaccessible by sending a copy
+/// shortcut. Never creates undo history.
 #[cfg(target_os = "windows")]
 fn clipboard_probe_selection() -> Option<String> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let _op = crate::clipboard::acquire_op_lock().ok()?;
-
-    // Cache original clipboard before touching it
-    let original = crate::clipboard::read_clipboard().unwrap_or_default();
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-    let sentinel = format!("__NEUROPEN_PROBE_SENTINEL_{}_{}__", std::process::id(), now);
-
-    crate::clipboard::write_clipboard(&sentinel).ok()?;
-    let _ = crate::injection::simulate_ctrl_c_raw();
-
-    // Poll up to CLIPBOARD_PROBE_POLL_MAX_MS for clipboard to change from sentinel
-    const POLL_MS: u64 = 10;
-    let mut elapsed = 0u64;
-    let result = loop {
-        std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
-        elapsed += POLL_MS;
-        let current = match crate::clipboard::read_clipboard() {
-            Ok(t) => t,
-            Err(_) => break None,
-        };
-        if current != sentinel {
-            let trimmed = current.trim().to_string();
-            break if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            };
-        }
-        if elapsed >= CLIPBOARD_PROBE_POLL_MAX_MS {
-            break None;
-        }
-    };
-
-    // Always restore original clipboard regardless of probe outcome
-    let _ = crate::clipboard::write_clipboard(&original);
-
-    result
+    crate::clipboard::probe_copied_text(
+        || crate::injection::send_copy_shortcut().is_ok(),
+        std::time::Duration::from_millis(CLIPBOARD_PROBE_POLL_MAX_MS),
+    )
 }
 
 /// Start a background thread that polls for text selection changes.
@@ -989,7 +988,7 @@ pub fn start_selection_watcher(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         init_com();
         let (mouse_tx, mouse_rx) = std::sync::mpsc::channel::<MouseHookEvent>();
-        start_mouse_hook_thread(mouse_tx);
+        start_input_hook_thread(mouse_tx);
 
         let mut mouse_state = MouseGestureState::new(get_cursor_pos());
         let mut pending_candidate: Option<ReleaseCandidate> = None;

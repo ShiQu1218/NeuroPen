@@ -9,7 +9,6 @@ export interface LocalSttModel {
   downloadUrl: string;
   fileName: string;
   installed: boolean;
-  active: boolean;
   modelPath: string;
   engine: string;
 }

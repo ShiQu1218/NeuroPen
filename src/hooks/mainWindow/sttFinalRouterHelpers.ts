@@ -120,6 +120,7 @@ export const openPreviewTextSession = async (
     preferenceCategoryLabel?: string;
     quickActionCommandId?: string;
   },
+  truncated = false,
 ) => {
   // Emit the session payload before showing the window so the preview UI opens
   // with the correct mode metadata even if focus arrives immediately.
@@ -137,7 +138,7 @@ export const openPreviewTextSession = async (
   });
   await showPreviewWindow({ focusable: true, focus: true });
   if (typeof staticOutput === "string") {
-    await emitPreviewStaticOutput(staticOutput);
+    await emitPreviewStaticOutput(staticOutput, truncated);
   }
 };
 

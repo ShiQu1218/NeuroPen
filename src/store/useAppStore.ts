@@ -166,7 +166,6 @@ interface AppState {
   language: AppLanguage;
   themePreference: ThemePreference;
   vocabularyTerms: string[];
-  ttsEnabled: boolean;
   ttsVoice: string;
   ttsRate: string;
   ttsPitch: string;
@@ -184,11 +183,11 @@ interface AppState {
   isRecording: boolean;
   selectedText: string;
   currentMode: AppMode;
-  transcript: string;
   sttError: string;
   localSttAvailable: boolean;
   apiKeySet: boolean;
   llmOutput: string;
+  llmTruncated: boolean;
   isLlmLoading: boolean;
   llmError: string;
   lastSelectedText: string;
@@ -196,7 +195,6 @@ interface AppState {
   isTtsPlaying: boolean;
   sttDurationMs: number;
   llmDurationMs: number;
-  pendingScreenshot: string;
   currentRequestId: string;
   currentPreferenceCategoryKey: string;
   currentPreferenceCategoryLabel: string;
@@ -234,16 +232,15 @@ interface AppState {
   setIsRecording: (recording: boolean) => void;
   setSelectedText: (text: string) => void;
   setCurrentMode: (mode: AppMode) => void;
-  setTranscript: (text: string) => void;
   setSttError: (error: string) => void;
   setLocalSttAvailable: (v: boolean) => void;
   setApiKeySet: (v: boolean) => void;
   setLlmOutput: (text: string) => void;
+  setLlmTruncated: (truncated: boolean) => void;
   setIsLlmLoading: (loading: boolean) => void;
   setLlmError: (error: string) => void;
   setLastSelectedText: (text: string) => void;
   setLastInstruction: (text: string) => void;
-  setTtsEnabled: (enabled: boolean) => void;
   setTtsVoice: (voice: string) => void;
   setTtsRate: (rate: string) => void;
   setTtsPitch: (pitch: string) => void;
@@ -259,7 +256,6 @@ interface AppState {
   setIsTtsPlaying: (playing: boolean) => void;
   setSttDurationMs: (ms: number) => void;
   setLlmDurationMs: (ms: number) => void;
-  setPendingScreenshot: (base64: string) => void;
   setCurrentRequestContext: (context: {
     requestId?: string;
     preferenceCategoryKey?: string;
@@ -301,7 +297,6 @@ const PERSISTED_APP_STATE_KEYS = [
   "language",
   "themePreference",
   "vocabularyTerms",
-  "ttsEnabled",
   "ttsVoice",
   "ttsRate",
   "ttsPitch",
@@ -484,9 +479,9 @@ const SESSION_RUNTIME_RESET: Pick<
   | "isRecording"
   | "selectedText"
   | "currentMode"
-  | "transcript"
   | "sttError"
   | "llmOutput"
+  | "llmTruncated"
   | "isLlmLoading"
   | "llmError"
   | "lastSelectedText"
@@ -494,7 +489,6 @@ const SESSION_RUNTIME_RESET: Pick<
   | "isTtsPlaying"
   | "sttDurationMs"
   | "llmDurationMs"
-  | "pendingScreenshot"
   | "currentRequestId"
   | "currentPreferenceCategoryKey"
   | "currentPreferenceCategoryLabel"
@@ -504,9 +498,9 @@ const SESSION_RUNTIME_RESET: Pick<
   isRecording: false,
   selectedText: "",
   currentMode: null,
-  transcript: "",
   sttError: "",
   llmOutput: "",
+  llmTruncated: false,
   isLlmLoading: false,
   llmError: "",
   lastSelectedText: "",
@@ -514,7 +508,6 @@ const SESSION_RUNTIME_RESET: Pick<
   isTtsPlaying: false,
   sttDurationMs: 0,
   llmDurationMs: 0,
-  pendingScreenshot: "",
   currentRequestId: "",
   currentPreferenceCategoryKey: "",
   currentPreferenceCategoryLabel: "",
@@ -569,7 +562,6 @@ export const useAppStore = create<AppState>()(
         language: "zh-TW",
         themePreference: "light",
         vocabularyTerms: [],
-        ttsEnabled: false,
         ttsVoice: "",
         ttsRate: "+0%",
         ttsPitch: "",
@@ -586,11 +578,11 @@ export const useAppStore = create<AppState>()(
         isRecording: false,
         selectedText: "",
         currentMode: null,
-        transcript: "",
         sttError: "",
         localSttAvailable: false,
         apiKeySet: false,
         llmOutput: "",
+        llmTruncated: false,
         isLlmLoading: false,
         llmError: "",
         lastSelectedText: "",
@@ -598,7 +590,6 @@ export const useAppStore = create<AppState>()(
         isTtsPlaying: false,
         sttDurationMs: 0,
         llmDurationMs: 0,
-        pendingScreenshot: "",
         currentRequestId: "",
         currentPreferenceCategoryKey: "",
         currentPreferenceCategoryLabel: "",
@@ -735,16 +726,16 @@ export const useAppStore = create<AppState>()(
         setIsRecording: (recording) => setRuntime({ isRecording: recording }),
         setSelectedText: (text) => setRuntime({ selectedText: text }),
         setCurrentMode: (mode) => setRuntime({ currentMode: mode }),
-        setTranscript: (text) => setRuntime({ transcript: text }),
         setSttError: (error) => setRuntime({ sttError: error }),
         setLocalSttAvailable: (v) => setRuntime({ localSttAvailable: v }),
         setApiKeySet: (v) => setRuntime({ apiKeySet: v }),
-        setLlmOutput: (text) => setRuntime({ llmOutput: text }),
+        // New text always starts out complete; the final result event marks a cut-off reply.
+        setLlmOutput: (text) => setRuntime({ llmOutput: text, llmTruncated: false }),
+        setLlmTruncated: (truncated) => setRuntime({ llmTruncated: truncated }),
         setIsLlmLoading: (loading) => setRuntime({ isLlmLoading: loading }),
         setLlmError: (error) => setRuntime({ llmError: error }),
         setLastSelectedText: (text) => setRuntime({ lastSelectedText: text }),
         setLastInstruction: (text) => setRuntime({ lastInstruction: text }),
-        setTtsEnabled: (enabled) => setPreferences(["ttsEnabled"], { ttsEnabled: enabled }),
         setTtsVoice: (voice) => setPreferences(["ttsVoice"], { ttsVoice: voice }),
         setTtsRate: (rate) => setPreferences(["ttsRate"], { ttsRate: rate }),
         setTtsPitch: (pitch) => setPreferences(["ttsPitch"], { ttsPitch: pitch }),
@@ -766,7 +757,6 @@ export const useAppStore = create<AppState>()(
         setIsTtsPlaying: (playing) => setRuntime({ isTtsPlaying: playing }),
         setSttDurationMs: (ms) => setRuntime({ sttDurationMs: ms }),
         setLlmDurationMs: (ms) => setRuntime({ llmDurationMs: ms }),
-        setPendingScreenshot: (base64) => setRuntime({ pendingScreenshot: base64 }),
         setCurrentRequestContext: (context) =>
           setRuntime({
             currentRequestId: context.requestId?.trim() ?? "",

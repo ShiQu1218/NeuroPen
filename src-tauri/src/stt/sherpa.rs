@@ -10,8 +10,9 @@ use crate::audio_capture::TARGET_SAMPLE_RATE;
 
 /// The exported Qwen3-ASR decoder caps prompt + audio + generated tokens at 512 (about 28 s of
 /// audio), so longer recordings are transcribed segment by segment.
-const QWEN3_MAX_SEGMENT_SECONDS: usize = 18;
-const QWEN3_MIN_SEGMENT_SECONDS: usize = 12;
+const QWEN3_SEGMENT_SECONDS: (usize, usize) = (12, 18);
+/// SenseVoice and Moonshine are trained on utterances of up to about 30 s.
+const SHORT_UTTERANCE_SEGMENT_SECONDS: (usize, usize) = (20, 28);
 const QWEN3_MAX_NEW_TOKENS: i32 = 256;
 const SPLIT_FRAME_SAMPLES: usize = TARGET_SAMPLE_RATE as usize / 10;
 
@@ -63,12 +64,12 @@ pub async fn transcribe(
             .ok_or("Recognizer cache not initialized")?
             .recognizer;
 
-        let segments = match engine {
-            SherpaEngine::Qwen3Asr => split_segments(&samples),
-            SherpaEngine::SenseVoice | SherpaEngine::Moonshine => vec![samples.as_slice()],
+        let segment_seconds = match engine {
+            SherpaEngine::Qwen3Asr => QWEN3_SEGMENT_SECONDS,
+            SherpaEngine::SenseVoice | SherpaEngine::Moonshine => SHORT_UTTERANCE_SEGMENT_SECONDS,
         };
         let mut transcript = String::new();
-        for segment in segments {
+        for segment in split_segments(&samples, segment_seconds) {
             let stream = recognizer.create_stream();
             stream.accept_waveform(TARGET_SAMPLE_RATE as i32, segment);
             recognizer.decode(&stream);
@@ -139,7 +140,8 @@ fn build_config(
                 file(&[&format!("tokenizer/{name}")])?;
             }
             model.qwen3_asr.tokenizer = Some(dir.join("tokenizer").to_string_lossy().to_string());
-            model.qwen3_asr.max_new_tokens = QWEN3_MAX_NEW_TOKENS;        }
+            model.qwen3_asr.max_new_tokens = QWEN3_MAX_NEW_TOKENS;
+        }
     }
     Ok(config)
 }
@@ -165,11 +167,14 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
-/// Splits audio into segments no longer than the Qwen3-ASR limit, cutting at the quietest
+/// Splits audio into segments no longer than the maximum, cutting at the quietest
 /// 100 ms frame between the minimum and maximum segment length to avoid splitting words.
-fn split_segments(samples: &[f32]) -> Vec<&[f32]> {
-    let max_len = QWEN3_MAX_SEGMENT_SECONDS * TARGET_SAMPLE_RATE as usize;
-    let min_len = QWEN3_MIN_SEGMENT_SECONDS * TARGET_SAMPLE_RATE as usize;
+pub(super) fn split_segments(
+    samples: &[f32],
+    (min_seconds, max_seconds): (usize, usize),
+) -> Vec<&[f32]> {
+    let max_len = max_seconds * TARGET_SAMPLE_RATE as usize;
+    let min_len = min_seconds * TARGET_SAMPLE_RATE as usize;
     let mut segments = Vec::new();
     let mut rest = samples;
     while rest.len() > max_len {
@@ -193,7 +198,7 @@ fn frame_energy(frame: &[f32]) -> f32 {
 }
 
 /// Chinese and Japanese segments join directly; Latin-script segments need a separating space.
-fn append_segment_text(transcript: &mut String, text: &str) {
+pub(super) fn append_segment_text(transcript: &mut String, text: &str) {
     let needs_space = matches!(
         (transcript.chars().last(), text.chars().next()),
         (Some(prev), Some(next)) if prev.is_ascii_graphic() && next.is_ascii_alphanumeric()
@@ -269,7 +274,7 @@ mod tests {
     #[test]
     fn short_audio_stays_one_segment() {
         let samples = vec![0.5; 10 * RATE];
-        assert_eq!(split_segments(&samples).len(), 1);
+        assert_eq!(split_segments(&samples, QWEN3_SEGMENT_SECONDS).len(), 1);
     }
 
     #[test]
@@ -278,12 +283,12 @@ mod tests {
         let silence_start = 15 * RATE;
         samples[silence_start..silence_start + SPLIT_FRAME_SAMPLES].fill(0.0);
 
-        let segments = split_segments(&samples);
+        let segments = split_segments(&samples, QWEN3_SEGMENT_SECONDS);
 
         assert_eq!(segments[0].len(), silence_start + SPLIT_FRAME_SAMPLES / 2);
         assert!(segments
             .iter()
-            .all(|segment| segment.len() <= QWEN3_MAX_SEGMENT_SECONDS * RATE));
+            .all(|segment| segment.len() <= QWEN3_SEGMENT_SECONDS.1 * RATE));
         assert_eq!(
             segments.iter().map(|segment| segment.len()).sum::<usize>(),
             samples.len()

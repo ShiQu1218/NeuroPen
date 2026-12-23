@@ -6,6 +6,7 @@ mod hotkey;
 mod injection;
 mod llm;
 mod mode_router;
+mod model_download;
 mod preference_learning;
 mod screenshot;
 mod selection;
@@ -17,27 +18,25 @@ mod undo;
 mod window_focus;
 
 use commands::attachment_commands::{
-    load_attachment, load_attachments_from_paths, pick_attachments, record_native_drop_paths,
+    load_attachments_from_paths, pick_attachments, record_native_drop_paths,
 };
 use commands::history_commands::{
     history_clear, history_delete, history_list, history_save, history_search,
     history_toggle_favorite,
 };
 use commands::llm_commands::{
-    call_llm, call_llm_text, call_llm_with_image, call_llm_with_images, cancel_llm_request,
-    clear_conversation, list_available_llm_models,
+    call_llm, call_llm_text, call_llm_with_images, cancel_llm_request, clear_conversation,
+    list_available_llm_models,
 };
-use commands::media_commands::{
-    take_screenshot, take_screenshot_region, tts_is_playing, tts_speak, tts_stop,
-};
+use commands::media_commands::{take_screenshot_region, tts_speak, tts_stop};
 use commands::preference_commands::{
     preference_clear_all, preference_clear_summary, preference_get_summary,
     preference_list_summaries, preference_rate_result,
 };
 use commands::stt_commands::{
     cancel_local_stt_download, delete_local_stt_model, get_stt_capabilities, has_api_key,
-    has_stt_api_key, install_local_stt_model, is_recording, list_audio_devices,
-    list_local_stt_models, select_local_stt_model, set_api_key, set_audio_device, set_stt_api_key,
+    has_stt_api_key, install_local_stt_model, list_audio_devices, list_local_stt_models,
+    set_api_key, set_audio_device, set_stt_api_key,
 };
 use commands::tts_commands::{
     cancel_local_tts_download, delete_local_tts_model, install_local_tts_model,
@@ -65,12 +64,6 @@ pub struct SelectionInfo {
 pub struct FocusInfo {
     pub hwnd: isize,
     pub session_id: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct CursorInfo {
-    pub x: i32,
-    pub y: i32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,17 +139,6 @@ fn acquire_single_instance_lock() -> Result<(), String> {
 
 // ── Tauri commands exposed to the frontend ──────────────────────────────
 
-/// Lock the current foreground window and cache clipboard.
-#[tauri::command]
-fn trigger_hotkey() -> Result<FocusInfo, String> {
-    let lock = window_focus::lock_foreground_window();
-    clipboard::cache_clipboard_for_session(lock.session_id)?;
-    Ok(FocusInfo {
-        hwnd: lock.hwnd,
-        session_id: lock.session_id,
-    })
-}
-
 /// Lock the current foreground window and cache the clipboard for the resulting
 /// selection/preview session. A rich clipboard is recorded as non-restorable;
 /// later paste then fails safely rather than erasing it.
@@ -187,12 +169,6 @@ fn get_selection() -> SelectionInfo {
     }
 }
 
-/// Read selected text by simulating Ctrl+C (fallback when UI Automation fails).
-#[tauri::command]
-fn read_selection_clipboard() -> Result<String, String> {
-    injection::read_selection_via_clipboard().map_err(|e| e.to_string())
-}
-
 /// Inject text into the locked foreground window.
 #[tauri::command]
 fn inject_text(
@@ -204,12 +180,6 @@ fn inject_text(
     let session_id = resolve_focus_session(session_id, request_id.as_deref())?;
     injection::inject_text_with_undo_for_session(&text, record_for_undo, session_id)
         .map_err(|e| e.to_string())
-}
-
-/// Undo the last direct injection (Alt+Z handler).
-#[tauri::command]
-fn undo_injection() -> Result<bool, String> {
-    undo::undo_last_injection()
 }
 
 /// Verify that the foreground window hasn't changed since locking.
@@ -236,14 +206,6 @@ fn restore_focus(session_id: Option<u64>, request_id: Option<String>) -> bool {
 #[tauri::command]
 fn get_foreground_window_title() -> String {
     window_focus::get_foreground_window_title()
-}
-
-#[tauri::command]
-fn get_cursor_position() -> CursorInfo {
-    // The frontend uses raw cursor coordinates to decide which monitor should
-    // host the screenshot overlay on multi-display setups.
-    let (x, y) = selection::get_cursor_position();
-    CursorInfo { x, y }
 }
 
 /// Write text to clipboard (for "Copy" button in Preview Window).
@@ -278,9 +240,10 @@ fn bind_focus_session(
     window_focus::bind_request_to_session(&request_id, session_id, source_request_id.as_deref())
 }
 
+/// True while the request can still be delivered to the window it was started from.
 #[tauri::command]
 fn has_focus_session(request_id: String) -> bool {
-    window_focus::request_session_id(&request_id).is_some()
+    window_focus::is_request_current(&request_id)
 }
 
 fn resolve_focus_session(session_id: Option<u64>, request_id: Option<&str>) -> Result<u64, String> {
@@ -302,23 +265,6 @@ fn start_recording(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn cancel_recording(app: tauri::AppHandle) -> Result<(), String> {
     stt::cancel_recording(app)
-}
-
-/// Start streaming partial transcription during recording.
-#[tauri::command]
-fn start_streaming_stt(
-    app: tauri::AppHandle,
-    engine: stt::SttEngine,
-    model_path: String,
-) -> Result<(), String> {
-    let (effective_engine, effective_model_path, effective_stt_language) =
-        get_effective_stt_config(engine, model_path);
-    stt::start_streaming_stt(
-        app,
-        effective_engine,
-        effective_model_path,
-        effective_stt_language,
-    )
 }
 
 /// Stop microphone audio capture and transcribe via the selected engine.
@@ -443,83 +389,75 @@ fn route_transcript(
     mode_router::build_route_result(&transcript, selected_text, &wake_word, incognito)
 }
 
-/// Get the initial mode routing based on whether text is selected.
-#[tauri::command]
-fn route_on_trigger(has_selection: bool) -> mode_router::AppMode {
-    mode_router::route_on_trigger(has_selection)
-}
-
 /// Change the global trigger hotkey at runtime.
 #[tauri::command]
 fn change_hotkey(app: tauri::AppHandle, hotkey_str: String) -> Result<(), String> {
-    let _transaction = HOTKEY_COMMAND_LOCK
-        .lock()
-        .map_err(|error| format!("Hotkey command lock poisoned: {error}"))?;
-    let normalized = hotkey_str.trim();
-    let (previous, _) = hotkey::current_trigger_hotkey();
-    if normalized.is_empty() {
-        hotkey::clear_trigger(&app)?;
-        if let Err(error) = hotkey::persist_trigger_hotkey("") {
-            let rollback = restore_trigger_hotkey(&app, &previous);
-            return Err(format_hotkey_persist_error("trigger", error, rollback));
-        }
-        return Ok(());
-    }
-    let (modifiers, code) = hotkey::parse_hotkey(normalized)?;
-    hotkey::change_trigger(&app, modifiers, code)?;
-    if let Err(error) = hotkey::persist_trigger_hotkey(normalized) {
-        let rollback = restore_trigger_hotkey(&app, &previous);
-        return Err(format_hotkey_persist_error("trigger", error, rollback));
-    }
-    Ok(())
+    apply_hotkey_change(
+        &app,
+        "trigger",
+        &hotkey_str,
+        hotkey::current_trigger_hotkey,
+        hotkey::change_trigger,
+        hotkey::clear_trigger,
+        hotkey::persist_trigger_hotkey,
+    )
 }
 
 /// Change the screenshot hotkey at runtime.
 #[tauri::command]
 fn change_screenshot_hotkey(app: tauri::AppHandle, hotkey_str: String) -> Result<(), String> {
-    let _transaction = HOTKEY_COMMAND_LOCK
-        .lock()
-        .map_err(|error| format!("Hotkey command lock poisoned: {error}"))?;
-    let normalized = hotkey_str.trim();
-    let (previous, _) = hotkey::current_screenshot_hotkey();
-    if normalized.is_empty() {
-        hotkey::clear_screenshot(&app)?;
-        if let Err(error) = hotkey::persist_screenshot_hotkey("") {
-            let rollback = restore_screenshot_hotkey(&app, &previous);
-            return Err(format_hotkey_persist_error("screenshot", error, rollback));
-        }
-        return Ok(());
-    }
-    let (modifiers, code) = hotkey::parse_hotkey(normalized)?;
-    hotkey::change_screenshot(&app, modifiers, code)?;
-    if let Err(error) = hotkey::persist_screenshot_hotkey(normalized) {
-        let rollback = restore_screenshot_hotkey(&app, &previous);
-        return Err(format_hotkey_persist_error("screenshot", error, rollback));
-    }
-    Ok(())
+    apply_hotkey_change(
+        &app,
+        "screenshot",
+        &hotkey_str,
+        hotkey::current_screenshot_hotkey,
+        hotkey::change_screenshot,
+        hotkey::clear_screenshot,
+        hotkey::persist_screenshot_hotkey,
+    )
 }
 
 /// Change the assistant dialog hotkey at runtime.
 #[tauri::command]
 fn change_dialog_hotkey(app: tauri::AppHandle, hotkey_str: String) -> Result<(), String> {
+    apply_hotkey_change(
+        &app,
+        "dialog",
+        &hotkey_str,
+        hotkey::current_dialog_hotkey,
+        hotkey::change_dialog,
+        hotkey::clear_dialog,
+        hotkey::persist_dialog_hotkey,
+    )
+}
+
+type ChangeHotkey = fn(
+    &tauri::AppHandle,
+    Option<tauri_plugin_global_shortcut::Modifiers>,
+    tauri_plugin_global_shortcut::Code,
+) -> Result<(), String>;
+type ClearHotkey = fn(&tauri::AppHandle) -> Result<(), String>;
+
+/// Registers the new hotkey (an empty value disables it) and persists it. The previous
+/// registration is restored when persisting fails.
+fn apply_hotkey_change(
+    app: &tauri::AppHandle,
+    kind: &str,
+    hotkey_str: &str,
+    current: fn() -> (String, bool),
+    change: ChangeHotkey,
+    clear: ClearHotkey,
+    persist: fn(&str) -> Result<(), String>,
+) -> Result<(), String> {
     let _transaction = HOTKEY_COMMAND_LOCK
         .lock()
         .map_err(|error| format!("Hotkey command lock poisoned: {error}"))?;
     let normalized = hotkey_str.trim();
-    let (previous, _) = hotkey::current_dialog_hotkey();
-    if normalized.is_empty() {
-        hotkey::clear_dialog(&app)?;
-        if let Err(error) = hotkey::persist_dialog_hotkey("") {
-            let rollback = restore_dialog_hotkey(&app, &previous);
-            return Err(format_hotkey_persist_error("dialog", error, rollback));
-        }
-        return Ok(());
-    }
-    let (modifiers, code) = hotkey::parse_hotkey(normalized)?;
-    hotkey::change_dialog(&app, modifiers, code)?;
-    if let Err(error) = hotkey::persist_dialog_hotkey(normalized) {
-        let rollback = restore_dialog_hotkey(&app, &previous);
-        return Err(format_hotkey_persist_error("dialog", error, rollback));
+    let (previous, _) = current();
+    register_hotkey(app, normalized, change, clear)?;
+    if let Err(error) = persist(normalized) {
+        let rollback = register_hotkey(app, &previous, change, clear);
+        return Err(format_hotkey_persist_error(kind, error, rollback));
     }
     Ok(())
 }
@@ -539,37 +477,16 @@ fn format_hotkey_persist_error(
     }
 }
 
-fn restore_trigger_hotkey(app: &tauri::AppHandle, previous: &str) -> Result<(), String> {
-    restore_hotkey(app, previous, hotkey::change_trigger, hotkey::clear_trigger)
-}
-
-fn restore_screenshot_hotkey(app: &tauri::AppHandle, previous: &str) -> Result<(), String> {
-    restore_hotkey(
-        app,
-        previous,
-        hotkey::change_screenshot,
-        hotkey::clear_screenshot,
-    )
-}
-
-fn restore_dialog_hotkey(app: &tauri::AppHandle, previous: &str) -> Result<(), String> {
-    restore_hotkey(app, previous, hotkey::change_dialog, hotkey::clear_dialog)
-}
-
-fn restore_hotkey(
+fn register_hotkey(
     app: &tauri::AppHandle,
-    previous: &str,
-    change: fn(
-        &tauri::AppHandle,
-        Option<tauri_plugin_global_shortcut::Modifiers>,
-        tauri_plugin_global_shortcut::Code,
-    ) -> Result<(), String>,
-    clear: fn(&tauri::AppHandle) -> Result<(), String>,
+    hotkey_str: &str,
+    change: ChangeHotkey,
+    clear: ClearHotkey,
 ) -> Result<(), String> {
-    if previous.trim().is_empty() {
+    if hotkey_str.trim().is_empty() {
         return clear(app);
     }
-    let (modifiers, code) = hotkey::parse_hotkey(previous)?;
+    let (modifiers, code) = hotkey::parse_hotkey(hotkey_str)?;
     change(app, modifiers, code)
 }
 
@@ -586,13 +503,6 @@ fn get_registered_hotkeys() -> RegisteredHotkeys {
         dialog_hotkey,
         dialog_persisted,
     }
-}
-
-// ── Context-aware window title ──────────────────────────────────────────
-
-#[tauri::command]
-fn get_app_context() -> String {
-    window_focus::get_foreground_window_title()
 }
 
 fn show_settings_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(), String> {
@@ -648,7 +558,6 @@ pub fn run() {
     }
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(hotkey::build_plugin())
@@ -658,29 +567,22 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            trigger_hotkey,
             lock_window,
             get_selection,
-            read_selection_clipboard,
             inject_text,
-            undo_injection,
             verify_focus,
             restore_focus,
             get_foreground_window_title,
-            get_cursor_position,
             copy_to_clipboard,
             restore_clipboard,
             bind_focus_session,
             has_focus_session,
-            load_attachment,
             load_attachments_from_paths,
             pick_attachments,
             start_recording,
             cancel_recording,
-            start_streaming_stt,
             stop_recording,
             set_runtime_stt_config,
-            is_recording,
             set_api_key,
             has_api_key,
             set_stt_api_key,
@@ -690,7 +592,6 @@ pub fn run() {
             install_local_stt_model,
             cancel_local_stt_download,
             delete_local_stt_model,
-            select_local_stt_model,
             list_local_tts_models,
             install_local_tts_model,
             cancel_local_tts_download,
@@ -702,7 +603,6 @@ pub fn run() {
             get_launch_on_startup,
             call_llm,
             call_llm_text,
-            call_llm_with_image,
             call_llm_with_images,
             list_available_llm_models,
             clear_conversation,
@@ -713,7 +613,6 @@ pub fn run() {
             preference_clear_summary,
             preference_clear_all,
             route_transcript,
-            route_on_trigger,
             change_hotkey,
             change_screenshot_hotkey,
             change_dialog_hotkey,
@@ -726,10 +625,7 @@ pub fn run() {
             history_toggle_favorite,
             tts_speak,
             tts_stop,
-            tts_is_playing,
-            take_screenshot,
             take_screenshot_region,
-            get_app_context,
         ])
         .setup(|app| {
             #[cfg(desktop)]
@@ -813,6 +709,13 @@ pub fn run() {
                     return;
                 }
 
+                // The pending transcript still needs its focus lock and
+                // clipboard cache, so keep both until it has been delivered.
+                if stt::is_transcribing() {
+                    let _ = handle_press.emit("neuropen://transcription-busy", ());
+                    return;
+                }
+
                 // Lock window & cache clipboard. If the clipboard contains a
                 // non-restorable rich format, do not start a flow that could
                 // later overwrite it.
@@ -857,26 +760,22 @@ pub fn run() {
             let handle_undo = app.handle().clone();
             app.listen("hotkey://undo", move |_event| {
                 println!("[event] hotkey://undo received");
-                match undo::undo_last_injection() {
-                    Ok(true) => {
-                        let _ = handle_undo.emit(
-                            "neuropen://undo-result",
-                            serde_json::json!({ "success": true }),
-                        );
-                    }
-                    Ok(false) => {
-                        let _ = handle_undo.emit(
-                            "neuropen://undo-result",
-                            serde_json::json!({ "success": false, "reason": "nothing_to_undo" }),
-                        );
-                    }
-                    Err(e) => {
-                        let _ = handle_undo.emit(
-                            "neuropen://undo-result",
-                            serde_json::json!({ "success": false, "reason": e }),
-                        );
-                    }
-                }
+                let app = handle_undo.clone();
+                // Undo waits for the hotkey keys to be released, so it must
+                // not block the event thread.
+                std::thread::spawn(move || {
+                    let Some(result) = undo::undo_last_injection() else {
+                        return;
+                    };
+                    let payload = match result {
+                        Ok(true) => serde_json::json!({ "success": true }),
+                        Ok(false) => {
+                            serde_json::json!({ "success": false, "reason": "nothing_to_undo" })
+                        }
+                        Err(reason) => serde_json::json!({ "success": false, "reason": reason }),
+                    };
+                    let _ = app.emit("neuropen://undo-result", payload);
+                });
             });
 
             Ok(())

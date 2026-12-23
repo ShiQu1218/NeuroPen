@@ -27,7 +27,7 @@ mod windows_capture {
             DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
         },
         Win32::{
-            Foundation::{BOOL, LPARAM, POINT, RECT},
+            Foundation::{BOOL, LPARAM, RECT},
             Graphics::{
                 Direct3D::D3D_DRIVER_TYPE_HARDWARE,
                 Direct3D11::{
@@ -39,7 +39,6 @@ mod windows_capture {
                 Dxgi::IDXGIDevice,
                 Gdi::{
                     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
-                    MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
                 },
             },
             System::WinRT::{
@@ -49,19 +48,6 @@ mod windows_capture {
         },
         core::{IInspectable, Interface, factory},
     };
-
-    pub fn capture_full_screen() -> Result<ScreenshotResult, String> {
-        let hmonitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
-        if hmonitor.0.is_null() {
-            return Err("Unable to locate the primary monitor for screenshot capture.".to_string());
-        }
-
-        let monitor_rect = get_monitor_rect(hmonitor)?;
-        let width = rect_width(&monitor_rect)?;
-        let height = rect_height(&monitor_rect)?;
-
-        capture_monitor_region(hmonitor, 0, 0, width, height)
-    }
 
     pub fn capture_region(x: i32, y: i32, w: u32, h: u32) -> Result<ScreenshotResult, String> {
         if w == 0 || h == 0 {
@@ -117,19 +103,6 @@ mod windows_capture {
         }
 
         encode_png(composited_rgba, w, h)
-    }
-
-    fn capture_monitor_region(
-        hmonitor: HMONITOR,
-        crop_x: u32,
-        crop_y: u32,
-        crop_w: u32,
-        crop_h: u32,
-    ) -> Result<ScreenshotResult, String> {
-        let (rgba_pixels, width, height) =
-            capture_monitor_region_rgba(hmonitor, crop_x, crop_y, crop_w, crop_h)
-                .or_else(|_| capture_monitor_region_rgba(hmonitor, crop_x, crop_y, crop_w, crop_h))?;
-        encode_png(rgba_pixels, width, height)
     }
 
     fn capture_monitor_region_rgba(
@@ -240,19 +213,6 @@ mod windows_capture {
                 .CreateForMonitor::<HMONITOR, GraphicsCaptureItem>(hmonitor)
                 .map_err(|e| format!("Failed to create the monitor capture item: {e}"))
         }
-    }
-
-    fn get_monitor_rect(hmonitor: HMONITOR) -> Result<RECT, String> {
-        let mut monitor_info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        unsafe {
-            GetMonitorInfoW(hmonitor, &mut monitor_info as *mut MONITORINFO as *mut _)
-                .ok()
-                .map_err(|e| format!("Failed to query monitor bounds: {e}"))?;
-        }
-        Ok(monitor_info.rcMonitor)
     }
 
     fn enumerate_intersecting_monitors(region_rect: &RECT) -> Result<Vec<(HMONITOR, RECT, RECT)>, String> {
@@ -504,17 +464,6 @@ mod windows_capture {
         u32::try_from(rect.bottom - rect.top)
             .map_err(|_| "Monitor height is outside the supported range.".to_string())
     }
-}
-
-/// Capture the entire primary screen.
-#[cfg(target_os = "windows")]
-pub fn capture_full_screen() -> Result<ScreenshotResult, String> {
-    windows_capture::capture_full_screen()
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn capture_full_screen() -> Result<ScreenshotResult, String> {
-    Err("Screenshot capture is only supported on Windows".to_string())
 }
 
 /// Capture a specific screen region.

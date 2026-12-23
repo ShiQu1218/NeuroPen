@@ -7,16 +7,20 @@ import SettingsToggle from "./SettingsToggle";
 
 interface SettingsHistorySectionProps {
   draftHistoryEnabled: boolean;
+  draftIncognito: boolean;
   draftPreferenceLearningEnabled: boolean;
   onToggleHistory: () => void;
+  onToggleIncognito: () => void;
   onTogglePreferenceLearning: () => void;
   t: ReturnType<typeof useI18n>["t"];
 }
 
 export default function SettingsHistorySection({
   draftHistoryEnabled,
+  draftIncognito,
   draftPreferenceLearningEnabled,
   onToggleHistory,
+  onToggleIncognito,
   onTogglePreferenceLearning,
   t,
 }: SettingsHistorySectionProps) {
@@ -72,6 +76,17 @@ export default function SettingsHistorySection({
           />
         </div>
         <p className="text-xs text-zinc-500">{t("settings.history.hint")}</p>
+      </div>
+      <div className="settings-card space-y-2">
+        <div className="flex items-center justify-between gap-3">
+          <label className="font-medium text-zinc-900">{t("settings.incognito.enable")}</label>
+          <SettingsToggle
+            checked={draftIncognito}
+            onChange={() => onToggleIncognito()}
+            ariaLabel={t("settings.incognito.enable")}
+          />
+        </div>
+        <p className="text-xs text-zinc-500">{t("settings.incognito.hint")}</p>
       </div>
       <div className="settings-card space-y-3">
         <div className="flex items-center justify-between gap-3">

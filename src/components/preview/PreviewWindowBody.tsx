@@ -55,6 +55,7 @@ interface PreviewWindowBodyProps {
   llmDurationMs: number;
   llmError: string;
   llmOutput: string;
+  llmTruncated: boolean;
   outputContentRef: RefObject<HTMLDivElement | null>;
   outputRef: RefObject<HTMLDivElement | null>;
   quickActionCommands: QuickActionCommand[];
@@ -93,6 +94,7 @@ export default function PreviewWindowBody({
   llmDurationMs,
   llmError,
   llmOutput,
+  llmTruncated,
   outputContentRef,
   outputRef,
   quickActionCommands,
@@ -303,6 +305,11 @@ export default function PreviewWindowBody({
             ) : (
               <span className="text-gray-400">{t("preview.empty")}</span>
             )}
+            {llmTruncated && !llmError && (
+              <p role="alert" className="mt-3 text-xs text-amber-700 dark:text-amber-300">
+                {t("preview.outputTruncated")}
+              </p>
+            )}
           </div>
         </div>
 
@@ -501,7 +508,7 @@ export default function PreviewWindowBody({
         <button
           data-preview-action="replace"
           className="btn-primary px-3 py-1.5 text-xs"
-          disabled={!hasOutput || isLlmLoading}
+          disabled={!hasOutput || isLlmLoading || llmTruncated}
           onClick={() => {
             if (isDragInteractionLocked()) return;
             void handleReplace();

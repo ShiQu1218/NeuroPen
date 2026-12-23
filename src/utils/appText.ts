@@ -119,7 +119,7 @@ export const looksLikeGfmMarkdown = (text: string) =>
   );
 
 export const looksLikeMathMarkdown = (text: string) =>
-  /(^|[^\\])\$\$[\s\S]+?\$\$|(^|[^\\])\$[^$\n]+?\$|\\\((?:[\s\S]+?)\\\)|\\\[(?:[\s\S]+?)\\\]|\\begin\{[a-zA-Z*]+\}|\\(?:sqrt|frac|times|cdot|left|right|alpha|beta|gamma|delta|theta|lambda|mu|pi|sigma|omega|sum|prod|int|log|ln|sin|cos|tan|cot|sec|csc|leq|geq|neq|approx|pm|mp|to|infty|text)\b/m.test(
+  /\{\\displaystyle\b|(^|[^\\])\$\$[\s\S]+?\$\$|(^|[^\\])\$[^$\n]+?\$|\\\((?:[\s\S]+?)\\\)|\\\[(?:[\s\S]+?)\\\]|\\begin\{[a-zA-Z*]+\}|\\(?:sqrt|frac|times|cdot|left|right|alpha|beta|gamma|delta|theta|lambda|mu|pi|sigma|omega|sum|prod|int|log|ln|sin|cos|tan|cot|sec|csc|leq|geq|neq|approx|pm|mp|to|infty|text)\b/m.test(
     text,
   );
 
@@ -145,6 +145,62 @@ const looksLikeMathSegment = (text: string) => {
   }
 
   return true;
+};
+
+const NON_LATIN_BOUNDARY_RE = /[\u3000-\u30FF\u3400-\u9FFF\uAC00-\uD7AF\uFF00-\uFFEF]/;
+const MATH_WORD_RE = /^(?:sin|cos|tan|cot|sec|csc|log|exp|lim|max|min|mod|gcd|lcm|det)$/i;
+const PROSE_WORD_RE = /^(?:[a-z]{3,}|is|of|to|in|on|at|by|we|if|or|so|as|be|it|an|no|my|do|go|up|us|he|me|am)$/i;
+
+/**
+ * Text without delimiters is only treated as a formula when it cannot be read as
+ * prose, a date, a phone number, a URL, a path or a slash/hyphen word.
+ */
+const isBareMath = (text: string) => {
+  if (
+    !looksLikeMathSegment(text) ||
+    NON_LATIN_BOUNDARY_RE.test(text) ||
+    /:\/\/|www\.|[@"]|[A-Za-z]:\\|\s[aI]$/.test(text) ||
+    text.split("{").length !== text.split("}").length
+  ) {
+    return false;
+  }
+  if (
+    !COMMON_TEX_COMMAND_RE.test(text) &&
+    !/[0-9A-Za-z)\]}]\s*[=^+*]\s*[-\\({0-9A-Za-z]/.test(text)
+  ) {
+    return false;
+  }
+  const words =
+    text
+      .replace(/\\(?:text|mathrm|mathbf|operatorname|begin|end)\*?\{[^}]*\}|_\{[^}]*\}|\\[A-Za-z]+/g, " ")
+      .match(/[A-Za-z]+/g) ?? [];
+  return !words.some((word) => PROSE_WORD_RE.test(word) && !MATH_WORD_RE.test(word));
+};
+
+/** Rewrites Wikipedia's copied `{\displaystyle …}` notation as inline math. */
+const rewriteDisplaystyle = (line: string) => {
+  const prefix = "{\\displaystyle";
+  let result = "";
+  let cursor = 0;
+  for (;;) {
+    const start = line.indexOf(prefix, cursor);
+    if (start < 0) break;
+    let end = start;
+    let depth = 0;
+    do {
+      if (line[end] === "{") depth += 1;
+      if (line[end] === "}") depth -= 1;
+      end += 1;
+    } while (depth > 0 && end < line.length);
+    const inner = line.slice(start + prefix.length, end - 1).trim();
+    if (depth > 0 || !inner || line[start - 1] === "$") {
+      result += line.slice(cursor, end);
+    } else {
+      result += `${line.slice(cursor, start)}$${inner}$`;
+    }
+    cursor = end;
+  }
+  return result + line.slice(cursor);
 };
 
 const findNextUnescapedDollar = (text: string, fromIndex: number) => {
@@ -198,31 +254,31 @@ const splitMathTailSuffix = (text: string) => {
   };
 };
 
-const wrapMathTailInSegment = (segment: string) => {
-  if (!segment.trim() || segment.includes("$")) {
+const MATH_END_RE = /\s+|(?=[\u3000-\u30FF\u3400-\u9FFF\uAC00-\uD7AF\uFF00-\uFFEF])|$/g;
+
+const wrapBareMath = (segment: string): string => {
+  if (segment.includes("$") || !/\\[A-Za-z]|[=^+*]/.test(segment)) {
     return segment;
   }
 
   for (let index = 0; index < segment.length; index += 1) {
-    const ch = segment[index];
-    const isCandidateStart =
-      (ch === "\\" && /[A-Za-z]/.test(segment[index + 1] ?? "")) ||
-      /[0-9A-Za-z]/.test(ch);
-    if (!isCandidateStart) {
+    // Only start at a token boundary, never in the middle of a word, URL or path.
+    if (
+      !/\\[A-Za-z]|[0-9A-Za-z]/.test(segment.slice(index, index + 2)) ||
+      !/[\\0-9A-Za-z]/.test(segment[index]) ||
+      /[\w\\./:=&?%@+*^-]/.test(segment[index - 1] ?? "")
+    ) {
       continue;
     }
 
-    const prefix = segment.slice(0, index);
-    const trailing = segment.slice(index);
-    const leadingWhitespace = trailing.match(/^\s*/)?.[0] ?? "";
-    const body = trailing.slice(leadingWhitespace.length);
-    const { core, suffix } = splitMathTailSuffix(body);
-
-    if (!looksLikeMathSegment(core)) {
-      continue;
+    const tail = segment.slice(index);
+    const ends = [...tail.slice(0, 200).matchAll(MATH_END_RE)].map((match) => match.index);
+    for (const end of ends.reverse()) {
+      const { core } = splitMathTailSuffix(tail.slice(0, end));
+      if (isBareMath(core)) {
+        return `${segment.slice(0, index)}$${core}$${wrapBareMath(tail.slice(core.length))}`;
+      }
     }
-
-    return `${prefix}${leadingWhitespace}$${core}$${suffix}`;
   }
 
   return segment;
@@ -269,10 +325,10 @@ const normalizeMalformedMathLines = (text: string) => {
       }
 
       const { prefix, content } = splitMarkdownListPrefix(line);
-      const repairedInlineMath = unwrapInvalidInlineMath(content);
+      const repairedInlineMath = unwrapInvalidInlineMath(rewriteDisplaystyle(content));
       const repairedContent = repairedInlineMath
         .split(MATH_CONNECTOR_SPLIT_RE)
-        .map((segment, index) => (index % 2 === 1 ? segment : wrapMathTailInSegment(segment)))
+        .map((segment, index) => (index % 2 === 1 ? segment : wrapBareMath(segment)))
         .join("");
       return `${prefix}${repairedContent}`;
     })
@@ -436,7 +492,7 @@ export const normalizeMathBlocks = (text: string): string => {
       trimmedNormalizedLine &&
       !LIST_PREFIX_RE.test(trimmedNormalizedLine) &&
       !trimmedNormalizedLine.includes("$") &&
-      looksLikeMathSegment(trimmedNormalizedLine)
+      isBareMath(trimmedNormalizedLine)
     ) {
       pushDisplayBlock("", [trimmedNormalizedLine]);
       continue;
