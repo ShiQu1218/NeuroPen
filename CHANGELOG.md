@@ -10,6 +10,15 @@ This project uses a simple changelog format inspired by Keep a Changelog.
 - Repository conduct expectations in `CODE_OF_CONDUCT.md`
 - GitHub issue and pull request templates
 - Public roadmap in `ROADMAP.md`
+
+### Changed
+
+- README and `README.zh-TW.md` now surface contribution flow, roadmap, changelog, and maintainer expectations
+
+## [0.4.0] - 2026-12-23
+
+### Added
+
 - Vocabulary terms now guide the speech engine itself (GPT Transcribe, local Whisper, and Qwen3-ASR), not only LLM refinement. With the cloud engine selected, the terms are sent to OpenAI together with the audio
 - A failed transcription can be retried from the recording indicator without speaking again. The audio stays in memory only, for at most 10 minutes, and audio recorded for a local engine is never uploaded by a retry
 - The recording indicator shows the live microphone level and warns after 3 seconds without sound
@@ -21,7 +30,6 @@ This project uses a simple changelog format inspired by Keep a Changelog.
 
 ### Changed
 
-- README and `README.zh-TW.md` now surface contribution flow, roadmap, changelog, and maintainer expectations
 - Default LLM models are now `gpt-6-luna` for OpenAI and `deepseek-flash` for DeepSeek, both with thinking disabled. Saved `gpt-4o-mini`, `gpt-4.1-mini`, and `deepseek-chat` selections are upgraded automatically
 - Default LLM models are also updated to `claude-haiku-5-5` for Claude, `gemini-3.5-flash-lite` for Gemini, `~openai/gpt-luna-latest` for OpenRouter, `qwen3.7-plus` for Qwen, `doubao-seed-2-0-lite-260428` for Doubao, and `qwen3.5:4b` for Ollama, with thinking off or minimal so dictated text is pasted sooner. Saved `doubao-seed-1-6-250615` (retired) and `qwen-plus` (retiring on 2027-03-01) selections are upgraded automatically; other saved selections are kept
 - The speech engine is prepared while the user is still speaking, so the first transcript no longer waits for a model load or a new connection
