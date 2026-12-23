@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { ReplacementRule } from "../utils/replacementRules";
 import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 import {
   DEFAULT_APP_PROFILES,
@@ -168,6 +169,7 @@ interface AppState {
   language: AppLanguage;
   themePreference: ThemePreference;
   vocabularyTerms: string[];
+  replacementRules: ReplacementRule[];
   ttsVoice: string;
   ttsRate: string;
   ttsPitch: string;
@@ -232,6 +234,7 @@ interface AppState {
   setLanguage: (language: AppLanguage) => void;
   setThemePreference: (themePreference: ThemePreference) => void;
   setVocabularyTerms: (terms: string[]) => void;
+  setReplacementRules: (rules: ReplacementRule[]) => void;
   setIsRecording: (recording: boolean) => void;
   setSelectedText: (text: string) => void;
   setCurrentMode: (mode: AppMode) => void;
@@ -301,6 +304,7 @@ const PERSISTED_APP_STATE_KEYS = [
   "language",
   "themePreference",
   "vocabularyTerms",
+  "replacementRules",
   "ttsVoice",
   "ttsRate",
   "ttsPitch",
@@ -569,6 +573,7 @@ export const useAppStore = create<AppState>()(
         language: "zh-TW",
         themePreference: "light",
         vocabularyTerms: [],
+        replacementRules: [],
         ttsVoice: "",
         ttsRate: "+0%",
         ttsPitch: "",
@@ -731,6 +736,7 @@ export const useAppStore = create<AppState>()(
         setLanguage: (language) => setPreferences(["language"], { language }),
         setThemePreference: (themePreference) => setPreferences(["themePreference"], { themePreference }),
         setVocabularyTerms: (terms) => setPreferences(["vocabularyTerms"], { vocabularyTerms: terms }),
+        setReplacementRules: (replacementRules) => setPreferences(["replacementRules"], { replacementRules }),
         setIsRecording: (recording) => setRuntime({ isRecording: recording }),
         setSelectedText: (text) => setRuntime({ selectedText: text }),
         setCurrentMode: (mode) => setRuntime({ currentMode: mode }),
@@ -935,4 +941,19 @@ export function reloadSetupGuideState() {
   if (setupGuideState) {
     useAppStore.setState({ setupGuideState });
   }
+}
+
+/**
+ * Re-read the speech corrections before appending to them, so a window that
+ * missed a broadcast cannot save a stale list. Nothing is written back.
+ */
+export function reloadSpeechCorrections() {
+  const rawValue = window.localStorage.getItem(APP_STORE_NAME);
+  const saved = rawValue
+    ? (JSON.parse(rawValue) as StorageValue<PersistedAppState>).state
+    : undefined;
+  useAppStore.setState({
+    ...(saved?.replacementRules && { replacementRules: saved.replacementRules }),
+    ...(saved?.vocabularyTerms && { vocabularyTerms: saved.vocabularyTerms }),
+  });
 }

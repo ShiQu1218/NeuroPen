@@ -32,6 +32,8 @@ import SettingsSetupGuide from "./settings/SettingsSetupGuide";
 import { checkSpeechEngine } from "../utils/setupGuide";
 import SettingsShortcutsSection from "./settings/SettingsShortcutsSection";
 import SettingsSidebar from "./settings/SettingsSidebar";
+import ReplacementRulesEditor from "./settings/ReplacementRulesEditor";
+import { addCorrectedTerm, findRuleProblem, upsertReplacementRule } from "../utils/replacementRules";
 import SettingsSttSection from "./settings/SettingsSttSection";
 import SettingsToggle from "./settings/SettingsToggle";
 import SettingsTtsSection from "./settings/SettingsTtsSection";
@@ -321,6 +323,8 @@ export default function Settings() {
     wakeWord,
     vocabularyTerms: vocabularyTerms.join("\n"),
   });
+  const replacementRules = useAppStore((s) => s.replacementRules);
+  const [replacementRulesDraft, setReplacementRulesDraft] = useState(replacementRules);
   const [llmModelsLoading, setLlmModelsLoading] = useState(false);
   const [llmModelDraft, setLlmModelDraft] = useState(llmModel);
   const [quickActionDraftCommands, setQuickActionDraftCommands] = useState<QuickActionCommand[]>(quickActionCommands);
@@ -560,6 +564,28 @@ export default function Settings() {
       }
       if (payload.quickActionCommands) {
         setQuickActionCommands(payload.quickActionCommands);
+      }
+      // Fix-once saves from another window: take only what is new into the drafts,
+      // so unsaved edits survive and a later Save cannot drop the addition.
+      const saved = useAppStore.getState();
+      if (payload.replacementRules) {
+        const added = payload.replacementRules.filter((rule) =>
+          !saved.replacementRules.some((old) => old.from === rule.from && old.to === rule.to));
+        setReplacementRulesDraft((draft) => added.reduce(upsertReplacementRule, draft));
+        saved.setReplacementRules(payload.replacementRules);
+      }
+      if (payload.vocabularyTerms) {
+        const added = payload.vocabularyTerms.filter((term) => !saved.vocabularyTerms.includes(term));
+        if (added.length) {
+          setSttTextDrafts((prev) => ({
+            ...prev,
+            vocabularyTerms: added.reduce(
+              (terms, term) => addCorrectedTerm(terms, term),
+              prev.vocabularyTerms.split("\n").filter((term) => term.trim()),
+            ).join("\n"),
+          }));
+        }
+        saved.setVocabularyTerms(payload.vocabularyTerms);
       }
     }).then((dispose) => {
       if (disposed) {
@@ -1147,6 +1173,19 @@ export default function Settings() {
     await broadcastSettingsSaved({ vocabularyTerms: nextVocabularyTerms });
     setPanelMessage("stt", "success", t("settings.saveApplied"));
   }, [broadcastSettingsSaved, setPanelMessage, setVocabularyTerms, sttTextDrafts.vocabularyTerms, t]);
+
+  const handleSaveReplacementRules = useCallback(async () => {
+    const problem = findRuleProblem(replacementRulesDraft);
+    if (problem) {
+      setPanelMessage("stt", "error", t(problem === "duplicate" ? "settings.stt.rulesDuplicate" : "settings.stt.rulesIncomplete"));
+      return;
+    }
+    const next = replacementRulesDraft.map((rule) => ({ from: rule.from.trim(), to: rule.to }));
+    useAppStore.getState().setReplacementRules(next);
+    setReplacementRulesDraft(next);
+    await broadcastSettingsSaved({ replacementRules: next });
+    setPanelMessage("stt", "success", t("settings.saveApplied"));
+  }, [broadcastSettingsSaved, replacementRulesDraft, setPanelMessage, t]);
 
   const handleImportVocabularyFile = useCallback(async (file: File | null) => {
     if (!file) {
@@ -1948,6 +1987,15 @@ export default function Settings() {
               }
               onSaveVocabularyTerms={handleSaveVocabularyTerms}
               onImportVocabularyFile={handleImportVocabularyFile}
+              replacementRulesEditor={(
+                <ReplacementRulesEditor
+                  rules={replacementRulesDraft}
+                  dirty={JSON.stringify(replacementRulesDraft) !== JSON.stringify(replacementRules)}
+                  onChange={setReplacementRulesDraft}
+                  onSave={() => void handleSaveReplacementRules()}
+                  t={t}
+                />
+              )}
               onInstallLocalModel={handleInstallLocalModel}
               onCancelLocalModelDownload={handleCancelLocalModelDownload}
               onDeleteLocalModel={handleDeleteLocalModel}

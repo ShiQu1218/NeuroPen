@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { useI18n } from "../../i18n";
 import type {
   PunctuationMode,
@@ -59,6 +60,7 @@ interface SettingsSttSectionProps {
   onInstallLocalModel: (modelId: string) => void | Promise<unknown>;
   onCancelLocalModelDownload: () => void | Promise<unknown>;
   onDeleteLocalModel: (modelId: string) => void | Promise<unknown>;
+  replacementRulesEditor: ReactNode;
   t: ReturnType<typeof useI18n>["t"];
 }
 
@@ -103,6 +105,7 @@ export default function SettingsSttSection({
   onVocabularyTermsDraftChange,
   onSaveVocabularyTerms,
   onImportVocabularyFile,
+  replacementRulesEditor,
   onInstallLocalModel,
   onCancelLocalModelDownload,
   onDeleteLocalModel,
@@ -347,6 +350,7 @@ export default function SettingsSttSection({
           aria-describedby="stt-vocabulary-cloud-hint"
         />
         <p id="stt-vocabulary-cloud-hint" className="text-xs text-zinc-500">{t("settings.stt.vocabularyCloudHint")}</p>
+        {replacementRulesEditor}
       </div>
 
       <div id="stt-model-downloads" tabIndex={-1} className="settings-card space-y-3">

@@ -11,6 +11,7 @@ import {
   normalizeStructuredText,
   stripWrappingQuotes,
 } from "../../utils/appText";
+import { applyReplacementRules, matchReplacementUtterance } from "../../utils/replacementRules";
 import type { ErrorSetter, SafeRegister, StatusSetter, TranslateFn } from "./listenerTypes";
 import {
   buildPromptOverride,
@@ -88,12 +89,20 @@ export async function registerSttFinalRouter({
     };
 
     try {
-      const result = await mainWindowService.routeTranscript(
-        transcript,
-        selectedText || null,
-        store.wakeWord,
-        store.incognito,
-      );
+      // A whole-utterance snippet is text to type, even if it mentions the wake word.
+      const snippet = selectedText ? undefined : matchReplacementUtterance(transcript, store.replacementRules);
+      // Routing sees what was said, so a replacement can never trigger the assistant.
+      const result = snippet !== undefined
+        ? { mode: "A", transcript: snippet }
+        : await mainWindowService.routeTranscript(
+          transcript,
+          selectedText || null,
+          store.wakeWord,
+          store.incognito,
+        );
+      if (snippet === undefined) {
+        result.transcript = applyReplacementRules(result.transcript, store.replacementRules);
+      }
 
       if (import.meta.env.DEV) console.log("[App] route_transcript result:", result);
       const mode = result.mode as "A" | "B2" | "C";
@@ -108,15 +117,17 @@ export async function registerSttFinalRouter({
         const modeACategory = buildOtherPreferenceCategory(t("history.preferenceOther"));
         const modeARequestId = generatePreferenceRequestId();
         await bindRequestFocus(modeARequestId);
-        let finalText = applyPunctuationMode(result.transcript, store.punctuationMode);
+        const verbatim = snippet !== undefined;
+        let finalText = snippet ?? applyPunctuationMode(result.transcript, store.punctuationMode);
         let usedLlmForModeA = false;
         let postInjectWarning = "";
-        const shouldRefine = store.sttOutputStrategy === "llmRefine" && !store.incognito;
+        const shouldRefine = store.sttOutputStrategy === "llmRefine" && !store.incognito && !verbatim;
         const shouldTranslate =
           store.sttOutputStrategy === "llmRefine" &&
           store.translationTarget &&
           store.translationTarget !== "off" &&
-          !store.incognito;
+          !store.incognito &&
+          !verbatim;
         const llmReady =
           (shouldRefine || shouldTranslate) &&
           (await mainWindowService.hasLlmApiKey(store.llmProvider).catch(() => false));
@@ -272,9 +283,11 @@ export async function registerSttFinalRouter({
           postInjectWarning = t("status.llmApiMissingOriginalOutput");
         }
 
-        finalText = usedLlmForModeA
-          ? normalizeStructuredText(finalText)
-          : normalizePlainTextOutput(finalText);
+        if (!verbatim) {
+          finalText = usedLlmForModeA
+            ? normalizeStructuredText(finalText)
+            : normalizePlainTextOutput(finalText);
+        }
 
         const saveModeAHistory = () =>
           saveHistoryIfAllowed(store, {

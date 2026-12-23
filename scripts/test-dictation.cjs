@@ -556,7 +556,7 @@ async function routerHarness(settings = {}, overrides = {}) {
   const state = {
     wakeWord: "助理", incognito: false, historyEnabled: true, contextAwareTone: false,
     preferenceLearningEnabled: false, punctuationMode: "off", sttOutputStrategy: "raw",
-    translationTarget: "off", outputMode: "DirectInject", vocabularyTerms: [], appProfiles: [],
+    translationTarget: "off", outputMode: "DirectInject", vocabularyTerms: [], replacementRules: [], appProfiles: [],
     preferredLanguage: {}, customLanguageVariants: [], sttLanguage: "auto", llmProvider: "openAi",
     llmModel: "model", modeAPrompt: "", modeBPrompt: "", modeCPrompt: "", selectedText: "live selection",
     llmOutput: "", llmTruncated: false, currentRequestId: "",
@@ -704,6 +704,84 @@ test("an assistant answer without a paste target goes to the preview", async () 
   await h.final("question");
   assert.equal(h.calls.llm[0].outputMode, "PreviewStream");
   assert.equal(h.calls.previews.length, 1);
+});
+
+test("replacement rules respect boundaries, prefer the longest match and run once", () => {
+  const rules = require(path.join(root, "src/utils/replacementRules.ts"));
+  const list = [
+    { from: "pen", to: "quill" }, { from: "new pen", to: "NeuroPen $&" }, { from: "quill", to: "no" },
+    { from: "助理", to: "助手" }, { from: " ", to: "never" }, { from: "my address", to: "1 Road\nCity" },
+  ];
+  const apply = (text) => rules.applyReplacementRules(text, list);
+  assert.equal(apply("A New Pen, a pen and a pencil"), "A NeuroPen $&, a quill and a pencil");
+  assert.equal(apply("open 2pen"), "open 2pen");
+  assert.equal(apply("叫助理來"), "叫助手來");
+  assert.equal(apply("用pen寫"), "用quill寫");
+  assert.equal(apply("  My Address。 "), "1 Road\nCity");
+  assert.equal(rules.matchReplacementUtterance("send my address", list), undefined);
+  assert.deepEqual(rules.upsertReplacementRule(list, { from: "PEN", to: "x" })[0], { from: "PEN", to: "x" });
+  assert.deepEqual(rules.addCorrectedTerm(["NeuroPen"], "neuropen"), ["NeuroPen"]);
+  assert.deepEqual(rules.addCorrectedTerm([], "a, b"), []);
+  assert.equal(rules.isCorrectableSelection("two\nlines"), false);
+  assert.equal(rules.findRuleProblem([{ from: "a", to: "\n" }]), undefined);
+  assert.equal(rules.findRuleProblem([{ from: "a", to: "" }]), "incomplete");
+  assert.equal(rules.findRuleProblem([{ from: " ", to: "b" }]), "incomplete");
+  assert.equal(rules.findRuleProblem([{ from: "a", to: "b" }, { from: " A", to: "c" }]), "duplicate");
+  const overlap = [{ from: "a a", to: "X" }, { from: "😀", to: "smile" }, { from: "οδοσ", to: "road" }];
+  assert.equal(rules.applyReplacementRules("ba a a, 😀😀 ΟΔΟΣ", overlap), "ba X, smilesmile road");
+  const many = Array.from({ length: 1000 }, (_, i) => ({ from: `term${i}`, to: `T${i}` }));
+  assert.equal(rules.applyReplacementRules("term1 term10 term999x term999", many), "T1 T10 term999x T999");
+});
+
+test("a whole-utterance snippet is pasted verbatim, without LLM or wake word routing", async () => {
+  const to = "助理\n  1 Road.\n";
+  const h = await routerHarness(
+    { sttOutputStrategy: "llmRefine", punctuationMode: "aggressive", replacementRules: [{ from: "my address", to }] },
+    { mode: "C" },
+  );
+  await h.final("My address.");
+  assert.deepEqual(h.calls.injected, [to]);
+  assert.deepEqual(h.calls.llm, []);
+  assert.equal(h.calls.routedSelection, undefined, "the router must not see the utterance");
+});
+
+test("rules rewrite a voice command but not its selected text", async () => {
+  const h = await routerHarness({ replacementRules: [{ from: "new pen", to: "NeuroPen" }] }, {
+    mode: "B2", recording: { focusSessionId: 42, selectedText: "new pen" },
+  });
+  await h.final("explain new pen");
+  assert.equal(h.calls.llm[0].instruction, "explain NeuroPen");
+  assert.equal(h.calls.llm[0].selectedText, "new pen");
+});
+
+test("fix-once pastes only over the same selection in its still-focused window", async () => {
+  // [open-time read, selection at paste time, focus kept, restore fails, pasted text]
+  for (const [seen, now, focusOk, restoreFails, expected] of [
+    ["wrong", "wrong ", true, false, "right "],
+    ["wrong", "wrong", true, true, "right"],
+    ["wrong", "wrong", false, false, null],
+    ["wrong", "", true, false, null],
+    ["wrong", "other", true, false, null],
+    ["other", "wrong", true, false, null],
+    ["", "", true, false, "right"],
+    ["", "other", true, false, null],
+  ]) {
+    const calls = [];
+    const module = { exports: {} };
+    vm.runInNewContext(compile(path.join(root, "src/utils/replaceSelection.ts")), {
+      module, exports: module.exports, console: { warn() {} }, setTimeout: (fn) => setImmediate(fn),
+      require: () => ({ mainWindowService: {
+        restoreFocus: async () => true,
+        verifyFocus: async () => focusOk,
+        getSelection: async () => ({ text: now }),
+        injectText: async (text) => { calls.push(text); },
+        restoreClipboard: async () => { calls.push("restore"); if (restoreFails) throw new Error("busy"); },
+      } }),
+    });
+    assert.equal(await module.exports.replaceSelection(7, "wrong", "right", seen), expected !== null);
+    // The first restore refreshes the snapshot before anything is pasted.
+    assert.deepEqual(calls, expected === null ? ["restore"] : ["restore", expected, "restore"]);
+  }
 });
 
 test("math repair leaves ordinary text alone and still fixes bare formulas", () => {

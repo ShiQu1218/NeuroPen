@@ -5,7 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { LogicalSize, PhysicalPosition } from "@tauri-apps/api/dpi";
 import { useI18n } from "../i18n";
 import { mainWindowService } from "../services/mainWindowService";
-import { useAppStore, type QuickActionCommand } from "../store/useAppStore";
+import { reloadSpeechCorrections, useAppStore, type QuickActionCommand } from "../store/useAppStore";
 import {
   buildOtherPreferenceCategory,
   buildQuickActionPreferenceCategory,
@@ -26,6 +26,8 @@ import {
 } from "../utils/previewAttachments";
 import { applySettingsToStore, type SettingsSavedPayload } from "../utils/settingsSync";
 import { clampToMonitorBounds } from "../utils/windowBounds";
+import { addCorrectedTerm, isCorrectableSelection, upsertReplacementRule } from "../utils/replacementRules";
+import { replaceSelection } from "../utils/replaceSelection";
 
 const ICON_SIZE = { width: 40, height: 40 };
 const EXPANDED_SIZE = { width: 220, height: 260 };
@@ -56,6 +58,9 @@ export default function QuickActionIcon() {
   const [animKey, setAnimKey] = useState(0);
   const [customInput, setCustomInput] = useState("");
   const [isInputFocused, setIsInputFocused] = useState(false);
+  // Selection offered for "Always write as", and the correction being typed for it.
+  const [correctable, setCorrectable] = useState("");
+  const [correction, setCorrection] = useState<{ wrong: string; sessionId?: number; seen: string; to: string } | null>(null);
   const collapseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fadeRaf = useRef<number | null>(null);
   const dragLockUntil = useRef(0);
@@ -86,6 +91,7 @@ export default function QuickActionIcon() {
         (event) => {
           stableSelectionRef.current = event.payload.text ?? "";
           stableFocusSessionIdRef.current = event.payload.sessionId;
+          setCorrectable(isCorrectableSelection(stableSelectionRef.current) ? stableSelectionRef.current.trim() : "");
         }
       );
       unlistenQaShow = await listen("neuropen://qa-show", () => {
@@ -93,6 +99,7 @@ export default function QuickActionIcon() {
           cancelAnimationFrame(fadeRaf.current);
         }
         setIconVisible(false);
+        setCorrection(null);
         setAnimKey((k) => k + 1);
         fadeRaf.current = requestAnimationFrame(() => {
           setIconVisible(true);
@@ -150,6 +157,22 @@ export default function QuickActionIcon() {
     }
   }, [expanded]);
 
+  /** `returnFocusTo` hands the keyboard back to the window this surface took it from. */
+  const collapse = useCallback(async (returnFocusTo?: number) => {
+    setExpanded(false);
+    setCustomInput("");
+    setCorrection(null);
+    setIsInputFocused(false);
+    await setWindowFocusable(false);
+    if (returnFocusTo) {
+      await mainWindowService.restoreFocus(returnFocusTo).catch(() => false);
+    }
+    await setQaInteracting(false);
+    await getCurrentWindow()
+      .setSize(new LogicalSize(ICON_SIZE.width, ICON_SIZE.height))
+      .catch(() => { });
+  }, [setQaInteracting, setWindowFocusable]);
+
   const scheduleCollapse = useCallback(function scheduleCollapse(force = false) {
     const remainingDragLockMs = dragLockUntil.current - Date.now();
     clearCollapseTimer();
@@ -175,15 +198,9 @@ export default function QuickActionIcon() {
       if (isInputFocused && !force) {
         return;
       }
-      setExpanded(false);
-      setCustomInput("");
-      void setWindowFocusable(false);
-      void setQaInteracting(false);
-      getCurrentWindow()
-        .setSize(new LogicalSize(ICON_SIZE.width, ICON_SIZE.height))
-        .catch(() => { });
+      void collapse();
     }, 180);
-  }, [clearCollapseTimer, isInputFocused, setQaInteracting, setWindowFocusable]);
+  }, [clearCollapseTimer, collapse, isInputFocused, setQaInteracting]);
 
   useEffect(() => {
     if (!expanded) {
@@ -395,6 +412,47 @@ export default function QuickActionIcon() {
     await showPreviewAndCallLlm(instruction, undefined, pointer);
   };
 
+  const startCorrection = async () => {
+    // Capture the target now: later selection events must not move it.
+    const wrong = correctable;
+    const sessionId = stableFocusSessionIdRef.current;
+    pinSelectionAnchor();
+    // Read before this window takes focus, while UI Automation still sees the target.
+    const seen = (await mainWindowService.getSelection().catch(() => null))?.text?.trim() ?? "";
+    setCorrection({ wrong, sessionId, seen, to: "" });
+    await setWindowFocusable(true, true);
+  };
+
+  const confirmCorrection = async () => {
+    if (!correction) return;
+    const { wrong, sessionId, seen, to } = correction;
+    const correct = to.trim();
+    if (!correct || correct === wrong) return;
+    // Close the form first, so a second Enter cannot paste twice.
+    setCorrection(null);
+    setIsInputFocused(false);
+    reloadSpeechCorrections();
+    const state = useAppStore.getState();
+    const replacementRules = upsertReplacementRule(state.replacementRules, { from: wrong, to: correct });
+    const vocabularyTerms = addCorrectedTerm(state.vocabularyTerms, correct);
+    state.setReplacementRules(replacementRules);
+    if (vocabularyTerms !== state.vocabularyTerms) state.setVocabularyTerms(vocabularyTerms);
+    await emit("neuropen://settings-saved", { replacementRules, vocabularyTerms });
+
+    await emit("neuropen://qa-suppress-current-selection", { cooldownMs: 1600 });
+    await setWindowFocusable(false);
+    const replaced = await replaceSelection(sessionId, wrong, correct, seen);
+    setExpanded(false);
+    await setQaInteracting(false);
+    const qaWindow = getCurrentWindow();
+    await qaWindow.hide();
+    await qaWindow.setSize(new LogicalSize(ICON_SIZE.width, ICON_SIZE.height)).catch(() => { });
+    await emit("neuropen://status", {
+      message: t(replaced ? "quickAction.ruleSaved" : "quickAction.ruleSavedNotReplaced"),
+      force: true,
+    });
+  };
+
   const handleStartDrag = async () => {
     dragLockUntil.current = Date.now() + 1500;
     try {
@@ -446,10 +504,61 @@ export default function QuickActionIcon() {
       >
         {t("quickAction.title")}
       </div>
+      {correction ? (
+        <form
+          className="flex flex-col gap-2 px-1"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void confirmCorrection();
+          }}
+        >
+          <label className="flex flex-col gap-1 text-xs">
+            <span className="break-words">{t("quickAction.alwaysWriteLabel", { wrong: correction.wrong })}</span>
+            <input
+              autoFocus
+              className="px-2.5 py-1.5 text-xs input-field dark:bg-zinc-900/90"
+              value={correction.to}
+              onChange={(e) => setCorrection({ ...correction, to: e.target.value })}
+              onMouseDown={() => {
+                void setWindowFocusable(true, true);
+              }}
+              onFocus={() => {
+                setIsInputFocused(true);
+                void setQaInteracting(true);
+              }}
+              onBlur={(e) => {
+                setIsInputFocused(false);
+                if (panelRef.current?.contains(e.relatedTarget)) return;
+                if (!panelRef.current?.matches(":hover")) {
+                  scheduleCollapse(true);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") void collapse(correction.sessionId);
+              }}
+            />
+          </label>
+          <button
+            type="submit"
+            className="btn-primary px-2.5 py-1.5 text-xs"
+            disabled={!correction.to.trim() || correction.to.trim() === correction.wrong}
+          >
+            {t("quickAction.alwaysWriteConfirm")}
+          </button>
+        </form>
+      ) : (<>
+      {correctable && (
+        <button
+          className="rounded-xl border border-zinc-200/60 bg-white/80 px-3 py-1.5 text-left hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900/80 dark:hover:bg-zinc-800"
+          onClick={() => void startCorrection()}
+        >
+          {t("quickAction.alwaysWrite")}
+        </button>
+      )}
       {visibleQuickActionCommands.length === 0 ? (
         <p className="px-2 py-1 text-xs text-slate-400 dark:text-zinc-500">{t("quickAction.empty")}</p>
       ) : (
-        <div className="max-h-[170px] overflow-y-auto space-y-1">
+        <div className="min-h-0 max-h-[170px] overflow-y-auto space-y-1">
           {visibleQuickActionCommands.map((command) => {
             const retainedAttachmentCount = command.attachments?.length ?? 0;
             const hasRetainedAttachments = retainedAttachmentCount > 0;
@@ -523,6 +632,7 @@ export default function QuickActionIcon() {
           →
         </button>
       </div>
+      </>)}
     </div>
   );
 }

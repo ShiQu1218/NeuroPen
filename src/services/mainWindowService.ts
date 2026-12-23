@@ -16,6 +16,7 @@ export interface RegisteredHotkeys {
 
 export interface SelectionState {
   has_selection: boolean;
+  text?: string | null;
 }
 
 export interface ScreenshotRegion {

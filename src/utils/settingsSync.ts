@@ -20,6 +20,7 @@ const SYNCED_SETTINGS = [
   "punctuationMode",
   "contextAwareTone",
   "vocabularyTerms",
+  "replacementRules",
   "llmProvider",
   "llmModel",
   "llmModelOptions",
