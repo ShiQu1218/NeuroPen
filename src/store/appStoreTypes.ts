@@ -31,7 +31,6 @@ export type SttEngine = "openAi" | "localWhisper" | "senseVoice" | "moonshine" |
 export type SttLanguage = "auto" | "zh" | "en" | "ja" | "ko" | "de" | "fr" | "es" | "ru" | "ar";
 export const OPENAI_STT_MODELS = [
   { id: "gpt-transcribe", label: "OpenAI GPT Transcribe" },
-  { id: "gpt-4o-mini-transcribe", label: "OpenAI GPT-4o Mini Transcribe" },
 ] as const;
 export type OpenAiSttModel = (typeof OPENAI_STT_MODELS)[number]["id"];
 export const DEFAULT_OPENAI_STT_MODEL: OpenAiSttModel = "gpt-transcribe";

@@ -135,6 +135,8 @@ const normalizePersistedProviderSelectedModels = (value: unknown): Partial<Recor
   return value as Partial<Record<LlmProvider, string>>;
 };
 
+export type SetupGuideState = "undecided" | "inProgress" | "done";
+
 interface AppState {
   // --- User preferences (persisted) ---
   wakeWord: string;
@@ -178,6 +180,7 @@ interface AppState {
   historyEnabled: boolean;
   preferenceLearningEnabled: boolean;
   appProfiles: AppProfile[];
+  setupGuideState: SetupGuideState;
 
   // --- Runtime state (not persisted) ---
   isRecording: boolean;
@@ -253,6 +256,7 @@ interface AppState {
   setHistoryEnabled: (enabled: boolean) => void;
   setPreferenceLearningEnabled: (enabled: boolean) => void;
   setAppProfiles: (profiles: AppProfile[]) => void;
+  setSetupGuideState: (state: SetupGuideState) => void;
   setIsTtsPlaying: (playing: boolean) => void;
   setSttDurationMs: (ms: number) => void;
   setLlmDurationMs: (ms: number) => void;
@@ -309,6 +313,7 @@ const PERSISTED_APP_STATE_KEYS = [
   "historyEnabled",
   "preferenceLearningEnabled",
   "appProfiles",
+  "setupGuideState",
 ] as const satisfies readonly (keyof AppState)[];
 
 type PersistedAppStateKey = (typeof PERSISTED_APP_STATE_KEYS)[number];
@@ -472,6 +477,8 @@ const createCrossWindowPersistController = () => {
   };
 };
 
+const APP_STORE_NAME = "neuropen-settings";
+
 const appStorePersistController = createCrossWindowPersistController();
 
 const SESSION_RUNTIME_RESET: Pick<
@@ -574,6 +581,7 @@ export const useAppStore = create<AppState>()(
         historyEnabled: false,
         preferenceLearningEnabled: false,
         appProfiles: DEFAULT_APP_PROFILES,
+        setupGuideState: "undecided",
 
         isRecording: false,
         selectedText: "",
@@ -754,6 +762,7 @@ export const useAppStore = create<AppState>()(
               state.customLanguageVariants
             ),
           })),
+        setSetupGuideState: (setupGuideState) => setPreferences(["setupGuideState"], { setupGuideState }),
         setIsTtsPlaying: (playing) => setRuntime({ isTtsPlaying: playing }),
         setSttDurationMs: (ms) => setRuntime({ sttDurationMs: ms }),
         setLlmDurationMs: (ms) => setRuntime({ llmDurationMs: ms }),
@@ -777,7 +786,7 @@ export const useAppStore = create<AppState>()(
       };
     },
     {
-      name: "neuropen-settings",
+      name: APP_STORE_NAME,
       storage: appStorePersistController.storage,
       onRehydrateStorage: () => {
         appStorePersistController.setHydrating(true);
@@ -913,3 +922,17 @@ export const useAppStore = create<AppState>()(
     }
   )
 );
+
+/**
+ * The main window decides the setup guide state after other windows have
+ * hydrated, so read just that key again. Nothing is written back.
+ */
+export function reloadSetupGuideState() {
+  const rawValue = window.localStorage.getItem(APP_STORE_NAME);
+  const setupGuideState = rawValue
+    ? (JSON.parse(rawValue) as StorageValue<PersistedAppState>).state?.setupGuideState
+    : undefined;
+  if (setupGuideState) {
+    useAppStore.setState({ setupGuideState });
+  }
+}

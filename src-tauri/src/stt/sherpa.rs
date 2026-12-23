@@ -1,11 +1,11 @@
 //! Local STT engines that run through the sherpa-onnx runtime: SenseVoice, Moonshine, Qwen3-ASR.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig};
 
-use super::validate_model_path;
+use super::{join_terms, validate_model_path, Audio, SttConfig};
 use crate::audio_capture::TARGET_SAMPLE_RATE;
 
 /// The exported Qwen3-ASR decoder caps prompt + audio + generated tokens at 512 (about 28 s of
@@ -14,6 +14,9 @@ const QWEN3_SEGMENT_SECONDS: (usize, usize) = (12, 18);
 /// SenseVoice and Moonshine are trained on utterances of up to about 30 s.
 const SHORT_UTTERANCE_SEGMENT_SECONDS: (usize, usize) = (20, 28);
 const QWEN3_MAX_NEW_TOKENS: i32 = 256;
+/// Hotwords share the 512-token decoder context with the audio and the generated text, so
+/// keep them to roughly 50 tokens.
+const QWEN3_HOTWORDS_MAX_BYTES: usize = 160;
 const SPLIT_FRAME_SAMPLES: usize = TARGET_SAMPLE_RATE as usize / 10;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -31,34 +34,49 @@ struct RecognizerCache {
 // One loaded model at a time keeps memory bounded; Qwen3-ASR alone holds about 2 GB.
 static RECOGNIZER_CACHE: Mutex<Option<RecognizerCache>> = Mutex::new(None);
 
-pub async fn transcribe(
+/// Returns the locked cache holding the model for `config`, loading it first if needed. Blocking:
+/// the cache stays locked during the load, so a concurrent caller waits and then reuses it.
+fn load_recognizer(
     engine: SherpaEngine,
-    model_path: &str,
-    samples: &[f32],
-    stt_language: &str,
-) -> Result<String, String> {
-    let config = build_config(engine, model_path, stt_language)?;
+    config: &OfflineRecognizerConfig,
+) -> Result<MutexGuard<'static, Option<RecognizerCache>>, String> {
     let cache_key = format!("{config:?}");
-    let samples = samples.to_vec();
+    let mut cache = RECOGNIZER_CACHE
+        .lock()
+        .map_err(|e| format!("{engine:?} recognizer cache lock poisoned: {e}"))?;
+    if cache.as_ref().map(|cached| cached.cache_key.as_str()) != Some(cache_key.as_str()) {
+        // Drop the previous model before loading the next one to avoid holding both.
+        *cache = None;
+        let recognizer = OfflineRecognizer::create(config)
+            .ok_or_else(|| format!("Failed to load the {engine:?} model."))?;
+        *cache = Some(RecognizerCache {
+            cache_key,
+            recognizer,
+        });
+    }
+    Ok(cache)
+}
+
+pub(super) async fn warm_up(engine: SherpaEngine, config: SttConfig) {
+    let _ = tokio::task::spawn_blocking(move || {
+        load_recognizer(engine, &build_config(engine, &config)?).map(drop)
+    })
+    .await;
+}
+
+pub(super) async fn transcribe(
+    engine: SherpaEngine,
+    config: &SttConfig,
+    samples: Audio,
+) -> Result<String, String> {
+    let config = build_config(engine, config)?;
 
     tokio::task::spawn_blocking(move || {
         if samples.is_empty() {
             return Ok(String::new());
         }
 
-        let mut cache = RECOGNIZER_CACHE
-            .lock()
-            .map_err(|e| format!("{engine:?} recognizer cache lock poisoned: {e}"))?;
-        if cache.as_ref().map(|cached| cached.cache_key.as_str()) != Some(cache_key.as_str()) {
-            // Drop the previous model before loading the next one to avoid holding both.
-            *cache = None;
-            let recognizer = OfflineRecognizer::create(&config)
-                .ok_or_else(|| format!("Failed to load the {engine:?} model."))?;
-            *cache = Some(RecognizerCache {
-                cache_key,
-                recognizer,
-            });
-        }
+        let cache = load_recognizer(engine, &config)?;
         let recognizer = &cache
             .as_ref()
             .ok_or("Recognizer cache not initialized")?
@@ -84,12 +102,8 @@ pub async fn transcribe(
     .map_err(|e| format!("{engine:?} blocking task panicked: {e}"))?
 }
 
-fn build_config(
-    engine: SherpaEngine,
-    model_path: &str,
-    stt_language: &str,
-) -> Result<OfflineRecognizerConfig, String> {
-    let canonical = strip_verbatim_prefix(validate_model_path(model_path)?);
+fn build_config(engine: SherpaEngine, stt: &SttConfig) -> Result<OfflineRecognizerConfig, String> {
+    let canonical = strip_verbatim_prefix(validate_model_path(&stt.model_path)?);
     let dir = if canonical.is_dir() {
         canonical.clone()
     } else {
@@ -119,7 +133,7 @@ fn build_config(
             } else {
                 file(&["model.int8.onnx", "model.onnx"])?
             };
-            model.sense_voice.language = Some(sensevoice_language(stt_language).to_string());
+            model.sense_voice.language = Some(sensevoice_language(&stt.language).to_string());
             model.sense_voice.use_itn = true;
             model.tokens = file(&["tokens.txt"])?;
         }
@@ -141,9 +155,19 @@ fn build_config(
             }
             model.qwen3_asr.tokenizer = Some(dir.join("tokenizer").to_string_lossy().to_string());
             model.qwen3_asr.max_new_tokens = QWEN3_MAX_NEW_TOKENS;
+            model.qwen3_asr.hotwords = qwen3_hotwords(&stt.vocabulary);
         }
     }
     Ok(config)
+}
+
+/// sherpa-onnx splits hotwords at ASCII commas, so one inside a term becomes a space.
+fn qwen3_hotwords(vocabulary: &[String]) -> Option<String> {
+    let terms: Vec<String> = vocabulary
+        .iter()
+        .map(|term| term.replace(',', " "))
+        .collect();
+    join_terms(&terms, ",", QWEN3_HOTWORDS_MAX_BYTES)
 }
 
 fn sensevoice_language(stt_language: &str) -> &'static str {
@@ -231,7 +255,14 @@ mod tests {
         let wave = sherpa_onnx::Wave::read(&wav).expect("read wav");
         assert_eq!(wave.sample_rate(), TARGET_SAMPLE_RATE as i32);
 
-        let text = transcribe(engine, &dir, wave.samples(), "auto")
+        let config = SttConfig {
+            engine: super::super::SttEngine::Qwen3Asr,
+            model_path: dir,
+            language: "auto".to_string(),
+            vocabulary: Vec::new(),
+        };
+        let audio = std::sync::Arc::new(wave.samples().to_vec());
+        let text = transcribe(engine, &config, audio)
             .await
             .expect("transcribe");
 
@@ -245,6 +276,12 @@ mod tests {
         assert_eq!(sensevoice_language("yue"), "yue");
         assert_eq!(sensevoice_language("zh-tw"), "auto");
         assert_eq!(sensevoice_language(""), "auto");
+    }
+
+    #[test]
+    fn a_comma_inside_a_term_does_not_split_the_hotword() {
+        let vocabulary = ["Acme,Inc".to_string(), "Tauri".to_string()];
+        assert_eq!(qwen3_hotwords(&vocabulary).unwrap(), "Acme Inc,Tauri");
     }
 
     #[test]

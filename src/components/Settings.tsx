@@ -28,6 +28,8 @@ import {
 } from "../utils/llmProviderModels";
 import SettingsHistorySection from "./settings/SettingsHistorySection";
 import SettingsQuickActionSection from "./settings/SettingsQuickActionSection";
+import SettingsSetupGuide from "./settings/SettingsSetupGuide";
+import { checkSpeechEngine } from "../utils/setupGuide";
 import SettingsShortcutsSection from "./settings/SettingsShortcutsSection";
 import SettingsSidebar from "./settings/SettingsSidebar";
 import SettingsSttSection from "./settings/SettingsSttSection";
@@ -519,6 +521,25 @@ export default function Settings() {
     };
   }, []);
 
+  // Dictation is pasted into this window only while a field can receive it.
+  useEffect(() => {
+    const report = () => {
+      const field = document.activeElement;
+      const editable = document.hasFocus()
+        && (field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement)
+        && field.matches(":read-write");
+      void emit("neuropen://settings-field-focus", { editable });
+    };
+    // While focusout runs, the next element is not active yet.
+    const reportAfterBlur = () => setTimeout(report, 0);
+    window.addEventListener("focusin", report);
+    window.addEventListener("focusout", reportAfterBlur);
+    return () => {
+      window.removeEventListener("focusin", report);
+      window.removeEventListener("focusout", reportAfterBlur);
+    };
+  }, []);
+
   useEffect(() => {
     let disposed = false;
     let unlistenSettings: (() => void) | undefined;
@@ -617,7 +638,11 @@ export default function Settings() {
 
     settingsService.hasSttApiKey()
       .then((hasKey) => setSttApiKeySet(hasKey))
-      .catch(() => setSttApiKeySet(false));
+      .catch((error) => {
+        // The credential store could not be read, which is not the same as "no key".
+        setSttApiKeySet(false);
+        setPanelMessage("stt", "error", String(error));
+      });
 
     setAudioDevicesLoading(true);
     settingsService.listAudioDevices()
@@ -655,6 +680,7 @@ export default function Settings() {
     setHotkey,
     setLaunchOnStartup,
     setLocalSttAvailable,
+    setPanelMessage,
     setScreenshotHotkey,
   ]);
 
@@ -777,14 +803,14 @@ export default function Settings() {
     return "";
   }, [normalizeHotkey, t]);
 
-  const resolveSttSelection = useCallback((modelChoice: string): {
+  const resolveSttSelection = useCallback((modelChoice: string, models: LocalSttModel[] = localModels): {
     engine: "openAi" | "localWhisper" | "senseVoice" | "moonshine" | "qwen3Asr";
     modelPath: string;
   } => {
     if (isOpenAiSttModel(modelChoice)) {
       return { engine: "openAi" as const, modelPath: modelChoice };
     }
-    const matchedLocalModel = localModels.find((model) => model.id === modelChoice && model.installed);
+    const matchedLocalModel = models.find((model) => model.id === modelChoice && model.installed);
     if (!matchedLocalModel) {
       return { engine: "openAi" as const, modelPath: DEFAULT_OPENAI_STT_MODEL };
     }
@@ -1016,10 +1042,12 @@ export default function Settings() {
     }
   }, [broadcastSettingsSaved, microphoneSource, setMicrophoneSource, setPanelMessage]);
 
-  const handleSttModelChoiceChange = useCallback(async (value: string) => {
-    const { engine, modelPath } = resolveSttSelection(value);
+  const handleSttModelChoiceChange = useCallback(async (value: string, models: LocalSttModel[] = localModels) => {
+    const { engine, modelPath } = resolveSttSelection(value, models);
+    // Read at call time: an install that activates its model finishes minutes after the click.
+    const { sttLanguage } = useAppStore.getState();
     const isExternalChoice = isOpenAiSttModel(value);
-    if (!isExternalChoice && !localModels.some((model) => model.id === value && model.installed)) {
+    if (!isExternalChoice && !models.some((model) => model.id === value && model.installed)) {
       setPanelMessage("stt", "error", t("settings.stt.localModelRequired"));
       return;
     }
@@ -1040,9 +1068,26 @@ export default function Settings() {
     setPanelMessage,
     setSttEngine,
     setSttModelPath,
-    sttLanguage,
     t,
   ]);
+
+  const openSpeechSetup = useCallback(async (targetId: "stt-model-downloads" | "stt-api-key") => {
+    setActiveSection("stt");
+    // The key field only exists while a cloud model is selected. Exploring must not
+    // replace a working engine, so switch only when nothing is usable.
+    if (
+      targetId === "stt-api-key" &&
+      sttEngine !== "openAi" &&
+      (await checkSpeechEngine(sttEngine, sttModelPath)) === false
+    ) {
+      await handleSttModelChoiceChange(DEFAULT_OPENAI_STT_MODEL);
+    }
+    requestAnimationFrame(() => {
+      const target = document.getElementById(targetId) ?? document.getElementById("stt-model");
+      target?.scrollIntoView({ block: "start" });
+      target?.focus({ preventScroll: true });
+    });
+  }, [handleSttModelChoiceChange, sttEngine, sttModelPath]);
 
   const handleSttLanguageChange = useCallback(async (value: typeof sttLanguage) => {
     const previousValue = sttLanguage;
@@ -1320,8 +1365,17 @@ export default function Settings() {
     );
     if (!success) {
       setFailedDownloadModelId(modelId);
+      return;
     }
-  }, [t, withModelBusy]);
+    // First local model for a user who cannot dictate yet: make it the active engine.
+    const { sttEngine, sttModelPath, localSttAvailable } = useAppStore.getState();
+    if (localSttAvailable && (await checkSpeechEngine(sttEngine, sttModelPath)) === false) {
+      const models = await settingsService.listLocalSttModels().catch(() => []);
+      if (models.some((model) => model.id === modelId && model.installed)) {
+        await handleSttModelChoiceChange(modelId, models);
+      }
+    }
+  }, [handleSttModelChoiceChange, t, withModelBusy]);
 
   const handleCancelLocalModelDownload = useCallback(async () => {
     await settingsService.cancelLocalSttDownload();
@@ -2003,7 +2057,7 @@ export default function Settings() {
                                 void handleAddLlmModelOption();
                               }
                             }}
-                            placeholder="gpt-4o-mini / openai/gpt-4o-mini / deepseek-chat"
+                            placeholder="gpt-6-luna / openai/gpt-6-luna / deepseek-flash"
                           />
                           <div className="mt-2 flex flex-wrap items-center gap-2">
                             <button type="button" onClick={() => void handleAddLlmModelOption()} disabled={!llmModelDraftDirty} className="btn-secondary px-3 py-2 text-xs disabled:opacity-40">{t("settings.llm.modelAdd")}</button>
@@ -2120,8 +2174,15 @@ export default function Settings() {
               footer={<SettingsUpdater t={t} layout="rail" />}
             />
           </aside>
-          <main className="relative flex h-full min-h-0 overflow-hidden">
-            {renderSection()}
+          <main className="relative flex h-full min-h-0 flex-col gap-4 overflow-hidden">
+            <SettingsSetupGuide
+              sttApiKeySet={sttApiKeySet}
+              localModels={localModels}
+              onChooseLocal={() => void openSpeechSetup("stt-model-downloads")}
+              onChooseCloud={() => void openSpeechSetup("stt-api-key")}
+              t={t}
+            />
+            <div className="flex min-h-0 flex-1">{renderSection()}</div>
             {activeProfile && activeProfilePromptDraft && (
               <SettingsAppProfileEditorOverlay
                 profile={activeProfile}

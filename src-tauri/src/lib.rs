@@ -77,14 +77,7 @@ pub struct RegisteredHotkeys {
     pub dialog_persisted: bool,
 }
 
-#[derive(Debug, Clone)]
-struct RuntimeSttConfig {
-    engine: stt::SttEngine,
-    model_path: String,
-    stt_language: String,
-}
-
-static RUNTIME_STT_CONFIG: Mutex<Option<RuntimeSttConfig>> = Mutex::new(None);
+static RUNTIME_STT_CONFIG: Mutex<Option<stt::SttConfig>> = Mutex::new(None);
 /// Covers the runtime registration plus persistence/rollback sequence for all
 /// mutable shortcuts. The plugin-level lock handles register state; this outer
 /// lock also prevents a second command from persisting an interleaved value.
@@ -92,23 +85,11 @@ static HOTKEY_COMMAND_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(target_os = "windows")]
 static SINGLE_INSTANCE_GUARD: Mutex<Option<std::net::TcpListener>> = Mutex::new(None);
 
-fn get_effective_stt_config(
-    engine: stt::SttEngine,
-    model_path: String,
-) -> (stt::SttEngine, String, String) {
+fn runtime_stt_config() -> Option<stt::SttConfig> {
     RUNTIME_STT_CONFIG
         .lock()
         .ok()
-        .and_then(|guard| {
-            guard.as_ref().map(|cfg| {
-                (
-                    cfg.engine.clone(),
-                    cfg.model_path.clone(),
-                    cfg.stt_language.clone(),
-                )
-            })
-        })
-        .unwrap_or((engine, model_path, "auto".to_string()))
+        .and_then(|guard| guard.clone())
 }
 
 #[cfg(target_os = "windows")]
@@ -259,7 +240,7 @@ fn resolve_focus_session(session_id: Option<u64>, request_id: Option<&str>) -> R
 /// Start microphone audio capture.
 #[tauri::command]
 fn start_recording(app: tauri::AppHandle) -> Result<(), String> {
-    stt::start_recording(app)
+    stt::start_recording(app, runtime_stt_config())
 }
 
 #[tauri::command]
@@ -274,14 +255,24 @@ fn stop_recording(
     engine: stt::SttEngine,
     model_path: String,
 ) -> Result<(), String> {
-    let (effective_engine, effective_model_path, effective_stt_language) =
-        get_effective_stt_config(engine, model_path);
-    stt::stop_recording(
-        app,
-        effective_engine,
-        effective_model_path,
-        effective_stt_language,
-    )
+    let config = runtime_stt_config().unwrap_or_else(|| stt::SttConfig {
+        engine,
+        model_path,
+        language: "auto".to_string(),
+        vocabulary: Vec::new(),
+    });
+    stt::stop_recording(app, config)
+}
+
+#[tauri::command]
+fn retry_transcription(app: tauri::AppHandle) -> Result<(), String> {
+    let config = runtime_stt_config().ok_or("尚未設定語音辨識引擎")?;
+    stt::retry_transcription(app, config)
+}
+
+#[tauri::command]
+fn discard_failed_recording() {
+    stt::discard_failed_recording();
 }
 
 #[tauri::command]
@@ -289,14 +280,16 @@ fn set_runtime_stt_config(
     engine: stt::SttEngine,
     model_path: String,
     stt_language: Option<String>,
+    vocabulary: Option<Vec<String>>,
 ) -> Result<(), String> {
     let mut guard = RUNTIME_STT_CONFIG
         .lock()
         .map_err(|e| format!("Failed to lock STT runtime config: {e}"))?;
-    *guard = Some(RuntimeSttConfig {
+    *guard = Some(stt::SttConfig {
         engine,
         model_path,
-        stt_language: stt_language.unwrap_or_else(|| "auto".to_string()),
+        language: stt_language.unwrap_or_else(|| "auto".to_string()),
+        vocabulary: vocabulary.unwrap_or_default(),
     });
     Ok(())
 }
@@ -582,6 +575,8 @@ pub fn run() {
             start_recording,
             cancel_recording,
             stop_recording,
+            retry_transcription,
+            discard_failed_recording,
             set_runtime_stt_config,
             set_api_key,
             has_api_key,
@@ -722,8 +717,10 @@ pub fn run() {
                 let focus_lock = window_focus::lock_foreground_window();
                 if let Err(error) = clipboard::cache_clipboard_for_session(focus_lock.session_id) {
                     eprintln!("[event] Cannot start hotkey session: {error}");
-                    let _ = handle_press
-                        .emit("neuropen://status", serde_json::json!({ "message": error }));
+                    let _ = handle_press.emit(
+                        "neuropen://status",
+                        serde_json::json!({ "message": error, "force": true }),
+                    );
                     return;
                 }
 
@@ -735,6 +732,12 @@ pub fn run() {
                 };
 
                 let initial_mode = mode_router::route_on_trigger(has_selection);
+                // Compared natively: the webview takes keyboard focus from its own window,
+                // so the frontend isFocused() reports false while a field is being edited.
+                let in_own_settings = handle_press
+                    .get_webview_window("settings")
+                    .and_then(|window| window.hwnd().ok())
+                    .is_some_and(|hwnd| hwnd.0 as isize == focus_lock.hwnd);
 
                 let _ = handle_press.emit(
                     "neuropen://mode-start",
@@ -744,6 +747,7 @@ pub fn run() {
                         "initial_mode": initial_mode,
                         "hwnd": focus_lock.hwnd,
                         "sessionId": focus_lock.session_id,
+                        "inOwnSettings": in_own_settings,
                     }),
                 );
             });

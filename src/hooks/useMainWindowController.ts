@@ -68,7 +68,10 @@ export function useMainWindowController() {
     // watcher's latest state. A later selection must not retarget its final STT.
     let recordingTarget: RecordingTarget | undefined;
     const pendingRecordings: RecordingTarget[] = [];
+    // Target of a failed transcription whose audio the backend still holds.
+    let failedRecording: RecordingTarget | undefined;
     let routingCount = 0;
+    let settingsFieldFocused = false;
 
     const safeRegister: SafeRegister = async (event, handler) => {
       const u = await listen(event, handler);
@@ -77,6 +80,17 @@ export function useMainWindowController() {
       } else {
         unlisten.push(u);
       }
+    };
+
+    // Sent directly and forced: the indicator must show it even over a retry offer,
+    // and the state effect skips a message that is already the current one.
+    const announce = (message: string) => {
+      setStatusMsg(message);
+      void emit("neuropen://status", { message, force: true });
+    };
+    const announceStartFailure = (err: unknown) => {
+      useAppStore.getState().setSttError(String(err));
+      announce(`${tLive("status.recordingStartFailed")}: ${String(err)}`);
     };
 
     const stopRecordingNow = async () => {
@@ -142,6 +156,49 @@ export function useMainWindowController() {
       }
     };
 
+    const retryFailedRecording = async () => {
+      const store = useAppStore.getState();
+      const target = failedRecording;
+      // Taking the target first turns a double click into a no-op.
+      if (!target) return;
+      // The indicator closes the offer on click, so say when the retry never started.
+      const reoffer = () => void emit("neuropen://recording-retry-rejected");
+      if (recordingStartupInFlight || store.isRecording) {
+        reoffer();
+        return;
+      }
+      failedRecording = undefined;
+      // Queued before awaiting, for the same reason as in stopRecordingNow.
+      pendingRecordings.push(target);
+      try {
+        await mainWindowService.retryTranscription();
+        setStatusMsg(tLive("status.recognizing"));
+      } catch (err) {
+        console.error("[App] retry_transcription failed:", err);
+        // An event may already have consumed the entry and settled this retry.
+        const pendingIndex = pendingRecordings.indexOf(target);
+        if (pendingIndex === -1) return;
+        pendingRecordings.splice(pendingIndex, 1);
+        store.setSttError(String(err));
+        if (!useAppStore.getState().isRecording) {
+          failedRecording = target;
+          reoffer();
+        }
+      }
+    };
+
+    const dismissFailedRecording = async () => {
+      const target = failedRecording;
+      if (!target) return;
+      failedRecording = undefined;
+      const store = useAppStore.getState();
+      const report = (err: unknown) => store.setSttError(String(err));
+      await mainWindowService.discardFailedRecording().catch(report);
+      if (target.focusSessionId !== undefined) {
+        await mainWindowService.restoreClipboard(target.focusSessionId).catch(report);
+      }
+    };
+
     const requestRecordingAction = async (action: "finish" | "cancel") => {
       if (recordingStopInFlight) return;
       // Cancellation takes priority over a pending finish during device startup.
@@ -162,17 +219,25 @@ export function useMainWindowController() {
       if (sttEngine !== "openAi") {
         return true;
       }
-      const hasKey = await mainWindowService.hasSttApiKey();
+      let hasKey: boolean;
+      try {
+        hasKey = await mainWindowService.hasSttApiKey();
+      } catch (err) {
+        console.error("[App] has_stt_api_key failed:", err);
+        announceStartFailure(err);
+        return false;
+      }
       if (hasKey) {
         return true;
       }
       const store = useAppStore.getState();
       store.setSttError(tLive("error.sttApiKeyRequired"));
-      setStatusMsg(tLive("status.setupSttApiKey"));
+      announce(tLive("status.setupSttApiKey"));
       return false;
     };
 
-    const startRecordingCapture = async ({ focusSessionId, selectedText }: RecordingTarget) => {
+    const startRecordingCapture = async (target: RecordingTarget) => {
+      const { focusSessionId } = target;
       const store = useAppStore.getState();
       // Avoid opening the microphone at all if the key was released while an
       // earlier preparation step (for example API-key validation) was pending.
@@ -191,7 +256,8 @@ export function useMainWindowController() {
         await mainWindowService.startRecording();
         // Commit this token only after native capture accepted the start. A
         // rejected newer hotkey must not retarget a still-pending final result.
-        recordingTarget = { focusSessionId, selectedText };
+        recordingTarget = { ...target, incognito: store.incognito };
+        failedRecording = undefined;
         store.setIsRecording(true);
         // Do not time-limit this latch: starting some audio devices can take longer
         // than the old 800 ms grace period. Once released, capture must stop even
@@ -203,9 +269,8 @@ export function useMainWindowController() {
         }
       } catch (err) {
         console.error("[App] start_recording failed:", err);
-        store.setSttError(String(err));
         store.setIsRecording(false);
-        setStatusMsg(tLive("status.recordingStartFailed"));
+        announceStartFailure(err);
       }
     };
 
@@ -297,6 +362,8 @@ export function useMainWindowController() {
       await registerSelectionListeners({
         safeRegister,
         selectionState,
+        // A kept retry target does not count: pausing quick actions for as long as the
+        // offer stays open is worse than a retry that ends in the preview window.
         isBusy: () =>
           useAppStore.getState().isRecording || pendingRecordings.length > 0 || routingCount > 0,
       });
@@ -311,7 +378,7 @@ export function useMainWindowController() {
         }
         if (hotkeyHeld) return;
         if (!store.sttEnabled) {
-          setStatusMsg(tLive("status.sttFeatureDisabled"));
+          announce(tLive("status.sttFeatureDisabled"));
           setTimeout(() => setStatusMsg(tLive("status.readyHoldHotkey")), 1500);
           return;
         }
@@ -322,7 +389,7 @@ export function useMainWindowController() {
         recordingStartupInFlight = true;
         try {
           // ── New session ──
-          const { has_selection, selected_text } = event.payload;
+          const { has_selection, selected_text, inOwnSettings } = event.payload;
           if (import.meta.env.DEV) console.log("[App] neuropen://mode-start", event.payload);
 
           resetSession();
@@ -334,6 +401,7 @@ export function useMainWindowController() {
               await startRecordingCapture({
                 focusSessionId: event.payload.sessionId,
                 selectedText: selected_text,
+                inOwnSettings,
               });
             }
           } else {
@@ -342,7 +410,11 @@ export function useMainWindowController() {
               ? "status.recordingPressToStop"
               : "status.recordingReleaseToStop"));
             if (await ensureSttReady(sttEngine)) {
-              await startRecordingCapture({ focusSessionId: event.payload.sessionId, selectedText: "" });
+              await startRecordingCapture({
+                focusSessionId: event.payload.sessionId,
+                selectedText: "",
+                inOwnSettings,
+              });
             }
           }
         } finally {
@@ -357,6 +429,10 @@ export function useMainWindowController() {
         emit("neuropen://status", { message: tLive("status.recognizing") }));
       await safeRegister("neuropen://recording-finish", () => requestRecordingAction("finish"));
       await safeRegister("neuropen://recording-cancel", () => requestRecordingAction("cancel"));
+      await safeRegister("neuropen://recording-retry", retryFailedRecording);
+      await safeRegister("neuropen://recording-dismiss", dismissFailedRecording);
+      // The backend has already dropped the audio; release the rest the same way.
+      await safeRegister("stt://retry-expired", dismissFailedRecording);
 
       // ── 2. hotkey RELEASE → finish only in hold mode ──
       await safeRegister("neuropen://hotkey-release", async () => {
@@ -392,7 +468,12 @@ export function useMainWindowController() {
         setSttError,
       });
 
+      await safeRegister<{ editable: boolean }>("neuropen://settings-field-focus", (event) => {
+        settingsFieldFocused = event.payload.editable;
+      });
+
       await registerSttFinalRouter({
+        isSettingsFieldFocused: () => settingsFieldFocused,
         safeRegister: (event, handler) =>
           safeRegister(event, async (payload) => {
             routingCount += 1;
@@ -449,13 +530,17 @@ export function useMainWindowController() {
       );
 
       // ── 4. STT error ──
-      await safeRegister<{ message: string }>("stt://error", (event) => {
+      await safeRegister<{ message: string; canRetry?: boolean }>("stt://error", (event) => {
         console.error("[App] stt://error:", event.payload.message);
         const store = useAppStore.getState();
-        pendingRecordings.shift();
+        const failed = pendingRecordings.shift();
+        failedRecording = event.payload.canRetry ? failed ?? { selectedText: "" } : undefined;
         store.setSttError(event.payload.message);
         store.setIsRecording(false);
-        setStatusMsg(tLive("status.sttError", { reason: event.payload.message }));
+        const message = tLive("status.sttError", { reason: event.payload.message });
+        // With no offer to carry it, the reason needs to stay up long enough to read.
+        if (event.payload.canRetry) setStatusMsg(message);
+        else announce(message);
       });
 
       // ── 5. Undo result ──

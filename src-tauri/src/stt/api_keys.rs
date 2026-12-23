@@ -45,10 +45,6 @@ fn keyring_read(user: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn keyring_get(user: &str) -> Option<String> {
-    keyring_read(user).ok().flatten()
-}
-
 fn keyring_delete(user: &str) -> Result<(), String> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, user)
         .map_err(|error| format!("Credential store error: {error}"))?;
@@ -211,39 +207,36 @@ pub(crate) fn set_stt_api_key(key: String) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn has_stt_api_key() -> bool {
-    if let Ok(guard) = STT_API_KEY_CACHE.lock() {
-        if guard.is_some() {
-            return true;
-        }
-    }
-    get_stt_api_key().is_ok()
+/// `Ok(false)` only when no key is stored; a credential store failure is an error.
+pub(crate) fn has_stt_api_key() -> Result<bool, String> {
+    Ok(find_stt_api_key()?.is_some())
 }
 
 pub(crate) fn get_stt_api_key() -> Result<String, String> {
-    if let Ok(guard) = STT_API_KEY_CACHE.lock() {
-        if let Some(ref key) = *guard {
-            return Ok(key.clone());
-        }
+    find_stt_api_key()?
+        .ok_or_else(|| "未設定 OpenAI STT API Key。請在設定中填入 STT API Key。".to_string())
+}
+
+fn find_stt_api_key() -> Result<Option<String>, String> {
+    let mut cache = STT_API_KEY_CACHE
+        .lock()
+        .map_err(|e| format!("Lock poisoned: {e}"))?;
+    if cache.is_some() {
+        return Ok(cache.clone());
     }
-    if let Some(key) = keyring_get(KEYRING_STT_USER) {
-        if let Ok(mut cache) = STT_API_KEY_CACHE.lock() {
-            *cache = Some(key.clone());
-        }
-        return Ok(key);
-    }
-    if let Ok(path) = stt_api_key_file_path() {
-        if path.is_file() {
-            migrate_key_file_to_keyring(&path, KEYRING_STT_USER);
-            if let Some(key) = keyring_get(KEYRING_STT_USER) {
-                if let Ok(mut cache) = STT_API_KEY_CACHE.lock() {
-                    *cache = Some(key.clone());
-                }
-                return Ok(key);
+    let mut stored = keyring_read(KEYRING_STT_USER);
+    if !matches!(stored, Ok(Some(_))) {
+        if let Ok(path) = stt_api_key_file_path() {
+            if path.is_file() {
+                migrate_key_file_to_keyring(&path, KEYRING_STT_USER);
+                stored = keyring_read(KEYRING_STT_USER);
             }
         }
     }
-    Err("未設定 OpenAI STT API Key。請在設定中填入 STT API Key。".to_string())
+    if let Ok(key) = &stored {
+        *cache = key.clone();
+    }
+    stored
 }
 
 #[cfg(test)]

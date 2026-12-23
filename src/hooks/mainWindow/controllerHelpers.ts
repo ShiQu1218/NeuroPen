@@ -3,6 +3,7 @@ import { resolveSttModelReference, useAppStore } from "../../store/useAppStore";
 import { normalizeSttEngine, normalizeSttLanguage } from "../../utils/appText";
 import { applySettingsToStore, type SettingsSavedPayload } from "../../utils/settingsSync";
 import { hideWindowByLabel, preventCloseDestroy } from "../../utils/windowLifecycle";
+import { openSetupGuideIfNeeded } from "../../utils/setupGuide";
 import type { SelectionListenerState, StatusSetter, TranslateFn } from "./listenerTypes";
 
 const MAIN_WINDOW_AUX_LABELS = [
@@ -19,6 +20,8 @@ export interface ModeStartPayload {
   initial_mode: string;
   hwnd: number;
   sessionId?: number;
+  /** Our own Settings window was the target when the hotkey was pressed. */
+  inOwnSettings?: boolean;
 }
 
 export function createSelectionListenerState(): SelectionListenerState {
@@ -51,6 +54,17 @@ async function waitForStoreHydration() {
   await new Promise<void>((resolve) => {
     useAppStore.persist.onFinishHydration(() => resolve());
   });
+}
+
+function sendRuntimeSttConfig() {
+  const store = useAppStore.getState();
+  const engine = normalizeSttEngine(String(store.sttEngine));
+  return mainWindowService.setRuntimeSttConfig(
+    engine,
+    resolveSttModelReference(engine, store.sttModelPath),
+    normalizeSttLanguage(store.sttLanguage),
+    store.vocabularyTerms,
+  );
 }
 
 export async function initializeMainWindowRuntime() {
@@ -98,19 +112,16 @@ export async function initializeMainWindowRuntime() {
     });
   }
 
-  await mainWindowService.setRuntimeSttConfig(
-    normalizeSttEngine(String(store.sttEngine)),
-    resolveSttModelReference(
-      normalizeSttEngine(String(store.sttEngine)),
-      store.sttModelPath,
-    ),
-    normalizeSttLanguage(store.sttLanguage),
-  ).catch((err) => {
+  await sendRuntimeSttConfig().catch((err) => {
     console.warn("[App] set_runtime_stt_config init failed:", err);
   });
 
   await mainWindowService.setAudioDevice(store.microphoneSource ?? "").catch((err) => {
     console.warn("[App] set_audio_device init failed:", err);
+  });
+
+  void openSetupGuideIfNeeded().catch((err) => {
+    console.warn("[App] setup guide failed to open:", err);
   });
 }
 
@@ -126,14 +137,11 @@ export function applySettingsSavedPayload(
   if (payload.screenshotEnabled === false) {
     void hideWindowByLabel("screenshot-overlay");
   }
-  if (payload.sttEngine || payload.sttLanguage || typeof payload.sttModelPath === "string") {
-    const nextStore = useAppStore.getState();
-    const nextEngine = normalizeSttEngine(String(nextStore.sttEngine));
-    void mainWindowService.setRuntimeSttConfig(
-      nextEngine,
-      resolveSttModelReference(nextEngine, nextStore.sttModelPath),
-      normalizeSttLanguage(nextStore.sttLanguage),
-    ).catch((err) => {
+  if (
+    payload.sttEngine || payload.sttLanguage || typeof payload.sttModelPath === "string" ||
+    payload.vocabularyTerms
+  ) {
+    void sendRuntimeSttConfig().catch((err) => {
       console.warn("[App] set_runtime_stt_config sync failed:", err);
     });
   }

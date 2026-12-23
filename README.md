@@ -142,7 +142,7 @@ If focus changes during processing, injection is cancelled and the clipboard is 
 
 | Provider | Type | Notes |
 |----------|------|-------|
-| OpenAI | Cloud | GPT-4o, GPT-4, GPT-3.5, etc. |
+| OpenAI | Cloud | GPT-6 Luna (default) and other GPT models |
 | Gemini | Cloud | Google Gemini series |
 | Claude | Cloud | Anthropic Claude series |
 | Grok | Cloud | xAI Grok series |
@@ -205,7 +205,6 @@ NeuroPen records while the hotkey is held, then requests one final transcript af
 | Engine | Type | Notes |
 |--------|------|-------|
 | OpenAI GPT Transcribe | Cloud | Default high-accuracy option; requires an API Key |
-| OpenAI GPT-4o Mini Transcribe | Cloud | Lower-cost option; requires an API Key |
 | Local Whisper | Local | Via whisper-rs / whisper.cpp, supports CPU and GPU (Vulkan) |
 | SenseVoice | Local | Bundled local STT option for zh/en/ja/ko/yue speech recognition |
 | Moonshine | Local | Lightweight English local STT models optimized for speed |
@@ -617,11 +616,10 @@ After CI completes, a Draft Release with the installer will appear on the **Rele
 | Problem | Solution |
 |---------|----------|
 | UI unchanged after update | Make sure you're running `src-tauri/target/release/neuropen.exe`, or reinstall via the NSIS package |
-| Local Whisper shows as disabled | Rebuild with `--features local-stt` or `--features local-stt-gpu` |
 | Ollama won't connect | Ensure Ollama is running and `localhost:11434` is accessible; model name must match an installed model |
 | llama.cpp won't connect | Ensure `llama-server` is running and `localhost:8080/v1/chat/completions` is reachable; model name must match the loaded server model alias |
 | LM Studio won't connect | Ensure the LM Studio local server is enabled and `localhost:1234/v1/chat/completions` is reachable; model name must match the served model id |
-| Replace failed / focus error | NeuroPen only injects into the window that was focused at hotkey trigger time; if focus changes during processing, it cancels and warns |
+| Replace failed / focus error | NeuroPen only injects into the window that was focused at hotkey trigger time; if focus changes during processing, the text opens in the preview window instead |
 | Quick Action icon not appearing | Some apps (games, custom-drawn UIs) don't support UI Automation API — use the Selection Voice Command (B2) path instead |
 | Simulated input blocked | Some Electron apps / games block Ctrl+V simulation — paste manually |
 
@@ -633,6 +631,7 @@ After CI completes, a Draft Release with the installer will appear on the **Rele
 - **Clipboard protection**: Caches before operations and restores after — users never lose clipboard content
 - **Secure storage**: API Keys stored encrypted via Windows Credential Manager (keyring)
 - **No background uploads**: All AI calls only happen when explicitly triggered by the user
+- **Vocabulary terms**: With the cloud speech engine selected, your vocabulary list (which may contain client or patient names) is sent to OpenAI as transcription keywords
 
 ---
 

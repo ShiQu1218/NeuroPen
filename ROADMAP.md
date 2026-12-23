@@ -1,34 +1,36 @@
 # Roadmap
 
-Last updated: 2026-03-14
+Last updated: 2026-12-23
 
-This roadmap is directional, not a guarantee. It exists to show likely areas of investment and where external contributors can help.
+This roadmap is directional, not a guarantee. It lists the areas that change how the app feels to use, in priority order.
 
-## Near-Term Priorities
+## Product Directions
 
-### 1. Lower contribution friction
+### 1. Understand the user's words
 
-- Keep developer docs current and explicit
-- Continue breaking large controllers into reviewable modules
-- Identify safe contribution areas that do not require full-stack context
+Names, jargon, and mixed-language terms should be right the first time. Vocabulary now reaches the speech engine itself. Next: suggest new vocabulary terms from corrections the user makes after a paste.
 
-### 2. Improve confidence in changes
+### 2. Feel instant
 
-- Add targeted regression tests around routing, settings persistence, and backend commands
-- Expand validation coverage where current checks are weak or slow to diagnose
+The wait after the user stops speaking should be short enough not to notice. The speech engine now warms up while the user talks. Next: measure key-release-to-text time on real recordings, then evaluate live transcription for long dictation.
+
+### 3. Never lose speech
+
+Spoken text must survive network failures, closed windows, and mistakes. Failed transcriptions can now be retried, and undeliverable text opens in the preview window. Next: recover a recording after the app itself closes, as an opt-in because it stores audio on disk.
+
+### 4. Always show what is happening
+
+The user should know at a glance that the microphone hears them. The indicator now shows the input level and warns about silence. Next: report a microphone that disconnects during a recording.
+
+### 5. First success in one minute
+
+A new user should complete one dictation without reading documentation. A setup guide now opens on first launch. Next: recommend a local model based on the computer's memory and language.
+
+## Engineering Priorities
+
+- Replace models before their provider shuts them down; check provider deprecation pages before each release
+- Add regression tests around routing, settings persistence, and backend commands
 - Document manual verification steps for Windows-specific workflows
-
-### 3. Improve project discoverability
-
-- Add short animated demos for major workflows
-- Keep release notes and changelog entries current
-- Make contribution entry points easier to find from the repository front page
-
-### 4. Improve community workflow
-
-- Maintain issue and PR templates
-- Curate starter tasks and clearer change scopes
-- Keep design and behavior changes aligned with OpenSpec
 
 ## Non-Goals
 

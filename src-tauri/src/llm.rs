@@ -422,15 +422,15 @@ async fn emit_output_stream(
 
 fn default_model(provider: &LlmProvider) -> &'static str {
     match provider {
-        LlmProvider::OpenAi => "gpt-4o-mini",
-        LlmProvider::Gemini => "gemini-3.8-flash",
-        LlmProvider::Claude => "claude-sonnet-5-5",
+        LlmProvider::OpenAi => "gpt-6-luna",
+        LlmProvider::Gemini => "gemini-3.5-flash-lite",
+        LlmProvider::Claude => "claude-haiku-5-5",
         LlmProvider::Grok => "grok-4.3",
-        LlmProvider::OpenRouter => "~openai/gpt-latest",
-        LlmProvider::Qwen => "qwen-plus",
-        LlmProvider::Doubao => "doubao-seed-1-6-250615",
-        LlmProvider::Deepseek => "deepseek-chat",
-        LlmProvider::Ollama => "llama3.2",
+        LlmProvider::OpenRouter => "~openai/gpt-luna-latest",
+        LlmProvider::Qwen => "qwen3.7-plus",
+        LlmProvider::Doubao => "doubao-seed-2-0-lite-260428",
+        LlmProvider::Deepseek => "deepseek-flash",
+        LlmProvider::Ollama => "qwen3.5:4b",
         LlmProvider::LlamaCpp => "Llama-3.2-3B-Instruct-Q4_K_M",
         LlmProvider::LmStudio => "local-model",
     }
@@ -696,6 +696,7 @@ fn join_text_parts(parts: &serde_json::Value) -> String {
 }
 
 fn openai_compatible_body(
+    provider: &LlmProvider,
     model: &str,
     stream: bool,
     system_prompt: &str,
@@ -716,14 +717,30 @@ fn openai_compatible_body(
         }));
         serde_json::Value::Array(parts)
     };
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "model": model,
         "stream": stream,
         "messages": [
             { "role": "system", "content": system_prompt },
             { "role": "user", "content": content },
         ]
-    })
+    });
+    // These defaults think unless told not to, which delays pasting dictated text.
+    match (provider, model) {
+        (LlmProvider::OpenAi, "gpt-6-luna") => body["reasoning_effort"] = "none".into(),
+        (LlmProvider::OpenRouter, "~openai/gpt-luna-latest") => {
+            body["reasoning"] = serde_json::json!({ "effort": "none" });
+        }
+        (LlmProvider::Deepseek, "deepseek-flash")
+        | (LlmProvider::Doubao, "doubao-seed-2-0-lite-260428") => {
+            body["thinking"] = serde_json::json!({ "type": "disabled" });
+        }
+        (LlmProvider::Qwen, "qwen3.7-plus" | "qwen3.8-flash") => {
+            body["enable_thinking"] = false.into();
+        }
+        _ => {}
+    }
+    body
 }
 
 async fn send_openai_compatible(
@@ -756,11 +773,15 @@ fn ollama_body(
             .map(|(image_base64, _)| *image_base64)
             .collect();
     }
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "model": model,
         "stream": stream,
         "messages": [{ "role": "system", "content": system_prompt }, user]
-    })
+    });
+    if model == "qwen3.5:4b" {
+        body["think"] = false.into();
+    }
+    body
 }
 
 async fn send_ollama(body: &serde_json::Value) -> Result<reqwest::Response, String> {
@@ -799,13 +820,12 @@ async fn send_gemini(
         .map_err(|e| format!("Gemini request failed: {e}"))
 }
 
-async fn send_claude(
-    api_key: &str,
+fn claude_body(
     model: &str,
     system_prompt: &str,
     user_text: &str,
     images: &[(&str, &str)],
-) -> Result<reqwest::Response, String> {
+) -> serde_json::Value {
     let mut content: Vec<_> = images
         .iter()
         .map(|(image_base64, image_mime_type)| {
@@ -816,16 +836,31 @@ async fn send_claude(
         })
         .collect();
     content.push(serde_json::json!({ "type": "text", "text": user_text }));
+    let mut body = serde_json::json!({
+        "model": model,
+        "max_tokens": CLAUDE_MAX_OUTPUT_TOKENS,
+        "system": system_prompt,
+        "messages": [{ "role": "user", "content": content }],
+    });
+    // Sonnet and Opus 5.6 reject this field, so it is sent for Haiku only.
+    if model == "claude-haiku-5-5" {
+        body["thinking"] = serde_json::json!({ "type": "disabled" });
+    }
+    body
+}
+
+async fn send_claude(
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    user_text: &str,
+    images: &[(&str, &str)],
+) -> Result<reqwest::Response, String> {
     HTTP_CLIENT
         .post("https://api.anthropic.com/v1/messages")
         .header("x-api-key", api_key)
         .header("anthropic-version", "2023-06-01")
-        .json(&serde_json::json!({
-            "model": model,
-            "max_tokens": CLAUDE_MAX_OUTPUT_TOKENS,
-            "system": system_prompt,
-            "messages": [{ "role": "user", "content": content }],
-        }))
+        .json(&claude_body(model, system_prompt, user_text, images))
         .send()
         .await
         .map_err(|e| format!("Claude request failed: {e}"))
@@ -1112,12 +1147,17 @@ fn openai_compatible_models_url(provider: &LlmProvider) -> Option<&'static str> 
 
 // Retired IDs fail every request, so saved settings that still carry them are upgraded here.
 // Keep in sync with RETIRED_LLM_MODEL_REPLACEMENTS in src/store/appStoreDefaults.ts.
-fn replace_retired_model(model: &str) -> &str {
-    match model {
-        "claude-3-5-sonnet-latest" => "claude-sonnet-5-5",
-        "gemini-1.5-flash" => "gemini-3.8-flash",
-        "grok-2-latest" => "grok-4.3",
-        other => other,
+// Scoped by provider because local runtimes and gateways may serve the same names.
+fn replace_retired_model<'a>(model: &'a str, provider: &LlmProvider) -> &'a str {
+    match (provider, model) {
+        (LlmProvider::OpenAi, "gpt-4o-mini" | "gpt-4.1-mini")
+        | (LlmProvider::Deepseek, "deepseek-chat")
+        | (LlmProvider::Claude, "claude-3-5-sonnet-latest")
+        | (LlmProvider::Gemini, "gemini-1.5-flash")
+        | (LlmProvider::Grok, "grok-2-latest")
+        | (LlmProvider::Qwen, "qwen-plus")
+        | (LlmProvider::Doubao, "doubao-seed-1-6-250615") => default_model(provider),
+        _ => model,
     }
 }
 
@@ -1125,7 +1165,7 @@ fn resolve_model(model: &str, provider: &LlmProvider) -> String {
     if model.trim().is_empty() {
         default_model(provider).to_string()
     } else {
-        replace_retired_model(model.trim()).to_string()
+        replace_retired_model(model.trim(), provider).to_string()
     }
 }
 
@@ -1301,7 +1341,8 @@ async fn call_provider(
         }
         _ => {
             let url = openai_compatible_url(provider)?;
-            let body = openai_compatible_body(model, false, system_prompt, user_text, images);
+            let body =
+                openai_compatible_body(provider, model, false, system_prompt, user_text, images);
             send_openai_compatible(provider, url, api_key, &body).await
         }
     }?;
@@ -1342,7 +1383,7 @@ async fn call_provider_preview_stream(
         }
         _ => {
             let url = openai_compatible_url(provider)?;
-            let body = openai_compatible_body(model, true, system_prompt, user_text, &[]);
+            let body = openai_compatible_body(provider, model, true, system_prompt, user_text, &[]);
             send_openai_compatible(provider, url, api_key, &body).await
         }
     }?;
@@ -1954,7 +1995,7 @@ mod tests {
         );
         assert_eq!(
             default_model(&LlmProvider::OpenRouter),
-            "~openai/gpt-latest"
+            "~openai/gpt-luna-latest"
         );
     }
 
@@ -1962,21 +2003,77 @@ mod tests {
     fn resolve_model_replaces_retired_ids_and_keeps_others() {
         assert_eq!(
             resolve_model(" claude-3-5-sonnet-latest ", &LlmProvider::Claude),
-            "claude-sonnet-5-5"
+            "claude-haiku-5-5"
         );
         assert_eq!(
             resolve_model("gemini-1.5-flash", &LlmProvider::Gemini),
-            "gemini-3.8-flash"
+            "gemini-3.5-flash-lite"
         );
         assert_eq!(
             resolve_model("grok-2-latest", &LlmProvider::Grok),
             "grok-4.3"
         );
-        assert_eq!(
-            resolve_model("gpt-4o-mini", &LlmProvider::OpenAi),
-            "gpt-4o-mini"
-        );
-        assert_eq!(resolve_model("", &LlmProvider::Claude), "claude-sonnet-5-5");
+        for (retired, provider) in [
+            ("gpt-4o-mini", LlmProvider::OpenAi),
+            ("gpt-4.1-mini", LlmProvider::OpenAi),
+            ("deepseek-chat", LlmProvider::Deepseek),
+            ("qwen-plus", LlmProvider::Qwen),
+            ("doubao-seed-1-6-250615", LlmProvider::Doubao),
+        ] {
+            assert_eq!(resolve_model(retired, &provider), default_model(&provider));
+        }
+        for (served, provider) in [
+            ("openai/gpt-4o-mini", LlmProvider::OpenRouter),
+            ("gpt-4o-mini", LlmProvider::LmStudio),
+            ("deepseek-chat", LlmProvider::LlamaCpp),
+            ("claude-sonnet-5-5", LlmProvider::Claude),
+            ("gemini-3.8-flash", LlmProvider::Gemini),
+            ("~openai/gpt-latest", LlmProvider::OpenRouter),
+        ] {
+            assert_eq!(resolve_model(served, &provider), served);
+        }
+        assert_eq!(resolve_model("", &LlmProvider::Claude), "claude-haiku-5-5");
+    }
+
+    #[test]
+    fn only_replacement_defaults_disable_thinking() {
+        let body = |provider, model| {
+            openai_compatible_body(&provider, model, false, "system", "user", &[])
+        };
+        let luna = body(LlmProvider::OpenAi, "gpt-6-luna");
+        assert_eq!(luna["reasoning_effort"], "none");
+        assert!(luna.get("thinking").is_none());
+        let flash = body(LlmProvider::Deepseek, "deepseek-flash");
+        assert_eq!(flash["thinking"]["type"], "disabled");
+        assert!(flash.get("reasoning_effort").is_none());
+        let router = body(LlmProvider::OpenRouter, "~openai/gpt-luna-latest");
+        assert_eq!(router["reasoning"]["effort"], "none");
+        let doubao = body(LlmProvider::Doubao, "doubao-seed-2-0-lite-260428");
+        assert_eq!(doubao["thinking"]["type"], "disabled");
+        for model in ["qwen3.7-plus", "qwen3.8-flash"] {
+            assert_eq!(body(LlmProvider::Qwen, model)["enable_thinking"], false);
+        }
+        for other in [
+            body(LlmProvider::OpenAi, "gpt-6"),
+            body(LlmProvider::OpenRouter, "gpt-6-luna"),
+            body(LlmProvider::LmStudio, "deepseek-flash"),
+        ] {
+            for field in [
+                "reasoning_effort",
+                "reasoning",
+                "thinking",
+                "enable_thinking",
+            ] {
+                assert!(other.get(field).is_none());
+            }
+        }
+
+        let claude = |model| claude_body(model, "system", "user", &[]);
+        assert_eq!(claude("claude-haiku-5-5")["thinking"]["type"], "disabled");
+        assert!(claude("claude-sonnet-5-6").get("thinking").is_none());
+        let ollama = |model| ollama_body(model, false, "system", "user", &[]);
+        assert_eq!(ollama("qwen3.5:4b")["think"], false);
+        assert!(ollama("llama3.2").get("think").is_none());
     }
 
     #[test]

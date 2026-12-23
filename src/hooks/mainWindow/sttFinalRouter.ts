@@ -33,6 +33,10 @@ import {
 export interface RecordingTarget {
   focusSessionId?: number;
   selectedText: string;
+  /** Incognito at recording time; a retry may run after it was switched off. */
+  incognito?: boolean;
+  /** Whether our Settings window had focus when the recording started. */
+  inOwnSettings?: boolean;
 }
 
 interface RegisterSttFinalRouterParams {
@@ -41,6 +45,7 @@ interface RegisterSttFinalRouterParams {
   setStatusMsg: StatusSetter;
   setSttError: ErrorSetter;
   takeRecording: () => RecordingTarget | undefined;
+  isSettingsFieldFocused: () => boolean;
 }
 
 export async function registerSttFinalRouter({
@@ -49,6 +54,7 @@ export async function registerSttFinalRouter({
   setStatusMsg,
   setSttError,
   takeRecording,
+  isSettingsFieldFocused,
 }: RegisterSttFinalRouterParams) {
   await safeRegister<{ text: string }>("stt://final", async (event) => {
     // This is the main mode handoff: raw final STT arrives here and then branches
@@ -56,7 +62,8 @@ export async function registerSttFinalRouter({
     const transcript = event.payload.text;
     // Consume the target that was queued when this recording stopped. A newer
     // recording or selection may already exist by the time this event runs.
-    const { focusSessionId, selectedText } = takeRecording() ?? { selectedText: "" };
+    const recording = takeRecording() ?? { selectedText: "" };
+    const { focusSessionId, selectedText } = recording;
     if (import.meta.env.DEV) console.log("[App] stt://final:", transcript);
     if (!transcript.trim()) {
       setStatusMsg(t("status.noValidSpeech"));
@@ -64,7 +71,8 @@ export async function registerSttFinalRouter({
       return;
     }
 
-    const store = useAppStore.getState();
+    const current = useAppStore.getState();
+    const store = { ...current, incognito: current.incognito || !!recording.incognito };
     const resetLlmRequestState = createLlmRequestStateReset(store);
     // A lost target must not cost the user the dictation: every mode can still
     // show its text in the preview, so report the failure instead of throwing.
@@ -114,7 +122,11 @@ export async function registerSttFinalRouter({
           (await mainWindowService.hasLlmApiKey(store.llmProvider).catch(() => false));
         const effectiveA = resolveEffectiveProfile(store, windowTitle, "A");
         const toneHint = effectiveA.toneHint;
-        const effectiveOutputModeA = effectiveA.outputMode;
+        // In our own Settings window a focused field takes the text; without one, a paste
+        // would report success and lose it, so the preview shows it instead.
+        const effectiveOutputModeA = !recording.inOwnSettings
+          ? effectiveA.outputMode
+          : isSettingsFieldFocused() ? "DirectInject" : "PreviewStream";
         const vocabHint = store.vocabularyTerms.length
           ? `Prefer these domain terms exactly when relevant: ${store.vocabularyTerms.join(", ")}.`
           : "";

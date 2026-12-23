@@ -8,13 +8,15 @@
 //!     `stt://final`         — final transcript ready
 //!     `stt://stop`          — recording ended
 //!     `stt://error`         — transcription failed
+//!     `stt://level`         — live input level while recording
+//!     `stt://retry-expired` — audio of a failed transcription was discarded
 
-use crate::audio_capture::{self, CaptureHandle, TARGET_SAMPLE_RATE};
+use crate::audio_capture::{self, is_effective_silence, CaptureHandle, TARGET_SAMPLE_RATE};
 use crate::llm::{LlmProvider, HTTP_CLIENT};
 use crate::model_download::{DownloadArtifact, ModelDownload};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::Emitter;
@@ -34,6 +36,18 @@ pub enum SttEngine {
     Moonshine,
     Qwen3Asr,
 }
+
+/// The speech settings shared by recording, warm-up and retry.
+#[derive(Clone)]
+pub struct SttConfig {
+    pub engine: SttEngine,
+    pub model_path: String,
+    pub language: String,
+    pub vocabulary: Vec<String>,
+}
+
+/// Recorded samples, shared so a failed transcription can be retried without copying them.
+type Audio = Arc<Vec<f32>>;
 
 /// Runtime capabilities — which engines are compiled in.
 #[derive(Debug, Clone, Serialize)]
@@ -64,6 +78,12 @@ static CAPTURE: Mutex<Option<CaptureHandle>> = Mutex::new(None);
 /// A transcription owns the capture lifecycle until its final event has been emitted,
 /// so a new recording cannot start while the previous one is still finalizing.
 static TRANSCRIPTION_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Audio of the last failed (or still running) transcription. Held in memory only.
+static FAILED_AUDIO: Mutex<Option<RetainedAudio>> = Mutex::new(None);
+const RETAINED_AUDIO_TTL: Duration = Duration::from_secs(10 * 60);
+const LOCAL_AUDIO_REFUSED_MESSAGE: &str =
+    "這段錄音是在使用本機辨識引擎時錄製的，不會上傳到雲端。錄音已捨棄，請重新錄音。";
+const LEVEL_INTERVAL: Duration = Duration::from_millis(70);
 static MODEL_DOWNLOAD: ModelDownload = ModelDownload::new("stt://model-download-progress");
 
 struct TranscriptionGuard;
@@ -152,7 +172,7 @@ pub fn set_stt_api_key(key: String) -> Result<(), String> {
     api_keys::set_stt_api_key(key)
 }
 
-pub fn has_stt_api_key() -> bool {
+pub fn has_stt_api_key() -> Result<bool, String> {
     api_keys::has_stt_api_key()
 }
 
@@ -170,33 +190,151 @@ pub struct SttResult {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SttError {
     pub message: String,
+    pub can_retry: bool,
+}
+
+fn emit_error(app: &tauri::AppHandle, message: String, can_retry: bool) {
+    let _ = app.emit("stt://error", SttError { message, can_retry });
+}
+
+struct RetainedAudio {
+    audio: Audio,
+    /// Recorded for a local engine, so it must never be uploaded.
+    local: bool,
+    /// Identifies the failure an expiry timer belongs to.
+    generation: u64,
+}
+
+type RetainedSlot = Mutex<Option<RetainedAudio>>;
+
+fn next_generation() -> u64 {
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+fn lock_retained(slot: &RetainedSlot) -> std::sync::MutexGuard<'_, Option<RetainedAudio>> {
+    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn retain_audio(slot: &RetainedSlot, audio: Audio, engine: &SttEngine) {
+    *lock_retained(slot) = Some(RetainedAudio {
+        audio,
+        local: *engine != SttEngine::OpenAi,
+        generation: next_generation(),
+    });
+}
+
+/// Drops the audio after a success. After a failure returns the generation to expire, or
+/// `None` when there is nothing left to retry.
+fn settle_retained_audio(slot: &RetainedSlot, succeeded: bool) -> Option<u64> {
+    let mut retained = lock_retained(slot);
+    if succeeded {
+        *retained = None;
+    }
+    retained.as_mut().map(|entry| {
+        entry.generation = next_generation();
+        entry.generation
+    })
+}
+
+/// Drops the audio unless a newer recording or retry has taken over since the failure.
+fn expire_retained_audio(slot: &RetainedSlot, generation: u64) -> bool {
+    let mut retained = lock_retained(slot);
+    let expired = retained
+        .as_ref()
+        .is_some_and(|entry| entry.generation == generation);
+    if expired {
+        *retained = None;
+    }
+    expired
+}
+
+/// Claims the transcription lease for a retry. `Ok(None)` means the audio was recorded for a
+/// local engine and has been discarded instead of being sent to a cloud one.
+fn claim_retry(
+    recording: bool,
+    transcribing: &AtomicBool,
+    slot: &RetainedSlot,
+    engine: &SttEngine,
+) -> Result<Option<Audio>, String> {
+    if recording {
+        return Err("Already recording".into());
+    }
+    if !claim_transcription(transcribing) {
+        return Err("Previous transcription is still processing".into());
+    }
+    let mut retained = lock_retained(slot);
+    let Some(entry) = retained.as_mut() else {
+        transcribing.store(false, Ordering::SeqCst);
+        return Err("No failed recording to retry".into());
+    };
+    if entry.local && *engine == SttEngine::OpenAi {
+        *retained = None;
+        transcribing.store(false, Ordering::SeqCst);
+        return Ok(None);
+    }
+    // A pending expiry must not remove the audio from under the running retry.
+    entry.generation = next_generation();
+    Ok(Some(entry.audio.clone()))
+}
+
+pub fn discard_failed_recording() {
+    *lock_retained(&FAILED_AUDIO) = None;
+}
+
+/// Opens a capture into an empty slot; the previous failed audio is dropped only if it succeeds.
+fn begin_capture<T>(
+    capture: &mut Option<T>,
+    retained: &RetainedSlot,
+    start: impl FnOnce() -> Result<T, String>,
+) -> Result<(), String> {
+    if capture.is_some() {
+        return Err("Already recording".into());
+    }
+    *capture = Some(start()?);
+    *lock_retained(retained) = None;
+    Ok(())
 }
 
 /// Starts microphone capture.
 /// Emits `stt://start` immediately.
-pub fn start_recording(app: tauri::AppHandle) -> Result<(), String> {
+pub fn start_recording(app: tauri::AppHandle, config: Option<SttConfig>) -> Result<(), String> {
     if is_transcribing() {
         return Err("Previous transcription is still processing".into());
     }
 
     // Keep the check and assignment under one lock so concurrent command calls
     // cannot create two captures and overwrite the first handle.
-    {
+    let read_level = {
         let mut guard = CAPTURE.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
         // Recheck after acquiring the capture lock. A previous recording may
         // have claimed its final-transcription lease while this call waited.
         if is_transcribing() {
             return Err("Previous transcription is still processing".into());
         }
-        if guard.is_some() {
-            return Err("Already recording".into());
-        }
-        *guard = Some(audio_capture::start()?);
-    }
+        begin_capture(&mut guard, &FAILED_AUDIO, audio_capture::start)?;
+        guard
+            .as_ref()
+            .map(CaptureHandle::level_reader)
+            .ok_or("Recording not started")?
+    };
 
     let _ = app.emit("stt://start", ());
+    let level_app = app.clone();
+    // The thread ends by itself once the capture is stopped or cancelled.
+    std::thread::spawn(move || loop {
+        std::thread::sleep(LEVEL_INTERVAL);
+        let Some(level) = read_level() else {
+            break;
+        };
+        let _ = level_app.emit("stt://level", serde_json::json!({ "level": level }));
+    });
+    if let Some(config) = config {
+        warm_up(config);
+    }
     println!("[stt] Recording started");
     Ok(())
 }
@@ -213,12 +351,7 @@ pub fn cancel_recording(app: tauri::AppHandle) -> Result<(), String> {
 
 /// Stops recording, transcribes via the selected engine, and emits the transcript.
 /// Returns immediately; transcription runs in the background.
-pub fn stop_recording(
-    app: tauri::AppHandle,
-    engine: SttEngine,
-    model_path: String,
-    stt_language: String,
-) -> Result<(), String> {
+pub fn stop_recording(app: tauri::AppHandle, config: SttConfig) -> Result<(), String> {
     // Always take and stop the capture handle first, so recording is guaranteed to stop
     // even if the API key is missing or other errors occur.
     let (handle, claimed) = {
@@ -241,30 +374,10 @@ pub fn stop_recording(
     );
 
     if samples.is_empty() {
-        let _ = app.emit(
-            "stt://error",
-            SttError {
-                message: "No audio captured".into(),
-            },
-        );
+        emit_error(&app, "No audio captured".into(), false);
         return Ok(());
     }
 
-    // Check API key after stopping — recording is already stopped at this point
-    let api_key = if engine == SttEngine::OpenAi {
-        match get_stt_api_key() {
-            Ok(k) => Some(k),
-            Err(e) => {
-                let _ = app.emit("stt://error", SttError { message: e });
-                return Ok(());
-            }
-        }
-    } else {
-        None
-    };
-
-    let duration_secs = samples.len() as f32 / TARGET_SAMPLE_RATE as f32;
-    println!("[stt] Audio duration: {:.2}s", duration_secs);
     if is_effective_silence(&samples) {
         println!("[stt] Effective silence detected; skipping transcript");
         let _ = app.emit(
@@ -276,20 +389,55 @@ pub fn stop_recording(
         return Ok(());
     }
 
-    // Spawn async task to transcribe
-    let app_clone = app.clone();
+    let audio = Arc::new(samples);
+    retain_audio(&FAILED_AUDIO, audio.clone(), &config.engine);
+    spawn_transcription(app, config, audio, transcription_guard);
+    Ok(())
+}
+
+/// Transcribes the retained audio of a failed transcription again.
+pub fn retry_transcription(app: tauri::AppHandle, config: SttConfig) -> Result<(), String> {
+    let claimed = {
+        // Holding CAPTURE keeps a new recording from starting before the claim.
+        let capture = CAPTURE.lock().map_err(|e| format!("Lock poisoned: {e}"))?;
+        claim_retry(
+            capture.is_some(),
+            &TRANSCRIPTION_ACTIVE,
+            &FAILED_AUDIO,
+            &config.engine,
+        )?
+    };
+    match claimed {
+        Some(audio) => spawn_transcription(app, config, audio, TranscriptionGuard),
+        None => emit_error(&app, LOCAL_AUDIO_REFUSED_MESSAGE.into(), false),
+    }
+    Ok(())
+}
+
+/// Forgets the audio of an old failure and withdraws the retry offer for it.
+fn schedule_expiry(app: tauri::AppHandle, generation: u64) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(RETAINED_AUDIO_TTL).await;
+        if expire_retained_audio(&FAILED_AUDIO, generation) {
+            let _ = app.emit("stt://retry-expired", ());
+        }
+    });
+}
+
+fn spawn_transcription(
+    app: tauri::AppHandle,
+    config: SttConfig,
+    audio: Audio,
+    transcription_guard: TranscriptionGuard,
+) {
+    let duration_secs = audio.len() as f32 / TARGET_SAMPLE_RATE as f32;
+    println!("[stt] Audio duration: {:.2}s", duration_secs);
     tauri::async_runtime::spawn(async move {
         let _transcription_guard = transcription_guard;
         let stt_start = std::time::Instant::now();
-        let result = transcribe_by_engine(
-            &engine,
-            api_key.as_deref(),
-            &model_path,
-            &samples,
-            &stt_language,
-        )
-        .await;
+        let result = transcribe_by_engine(&config, audio).await;
         let stt_duration_ms = stt_start.elapsed().as_millis() as u64;
+        let expiry = settle_retained_audio(&FAILED_AUDIO, result.is_ok());
         match result {
             Ok(raw_text) => {
                 #[cfg(debug_assertions)]
@@ -300,23 +448,55 @@ pub fn stop_recording(
                     println!("[stt] Sanitized transcript: {:?}", text);
                 }
                 // Feature 13: emit STT duration metric
-                let _ = app_clone.emit(
+                let _ = app.emit(
                     "stt://metrics",
                     serde_json::json!({
                         "durationMs": stt_duration_ms,
                         "audioLengthSecs": duration_secs,
                     }),
                 );
-                let _ = app_clone.emit("stt://final", SttResult { text });
+                let _ = app.emit("stt://final", SttResult { text });
             }
             Err(e) => {
+                // Server error bodies can echo the transcript or vocabulary.
+                #[cfg(debug_assertions)]
                 eprintln!("[stt] Transcription error: {e}");
-                let _ = app_clone.emit("stt://error", SttError { message: e });
+                emit_error(&app, e, expiry.is_some());
+                if let Some(generation) = expiry {
+                    schedule_expiry(app, generation);
+                }
             }
         }
     });
+}
 
-    Ok(())
+/// Prepares the engine while the user is still speaking. Failures are ignored here because
+/// the transcription that follows reports them.
+fn warm_up(config: SttConfig) {
+    tauri::async_runtime::spawn(async move {
+        let engine = match config.engine {
+            SttEngine::OpenAi => {
+                // No credentials and no audio: this only leaves a pooled connection behind.
+                let _ = HTTP_CLIENT
+                    .head(OPENAI_TRANSCRIPTION_URL)
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await;
+                return;
+            }
+            SttEngine::LocalWhisper => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    whisper_context(&validate_whisper_model_path(&config.model_path)?).map(drop)
+                })
+                .await;
+                return;
+            }
+            SttEngine::SenseVoice => sherpa::SherpaEngine::SenseVoice,
+            SttEngine::Moonshine => sherpa::SherpaEngine::Moonshine,
+            SttEngine::Qwen3Asr => sherpa::SherpaEngine::Qwen3Asr,
+        };
+        sherpa::warm_up(engine, config).await;
+    });
 }
 
 /// Returns true if currently recording.
@@ -352,105 +532,95 @@ fn validate_model_path(model_path: &str) -> Result<PathBuf, String> {
 }
 
 /// Central routing for all STT engines.
-async fn transcribe_by_engine(
-    engine: &SttEngine,
-    api_key: Option<&str>,
-    model_path: &str,
-    samples: &[f32],
-    stt_language: &str,
-) -> Result<String, String> {
-    match engine {
-        SttEngine::OpenAi => {
-            transcribe_openai(api_key.unwrap_or(""), model_path, samples, stt_language).await
+async fn transcribe_by_engine(config: &SttConfig, audio: Audio) -> Result<String, String> {
+    let engine = match config.engine {
+        SttEngine::OpenAi => return transcribe_openai(config, &audio).await,
+        SttEngine::LocalWhisper => return transcribe_local(config, audio).await,
+        SttEngine::SenseVoice => sherpa::SherpaEngine::SenseVoice,
+        SttEngine::Moonshine => sherpa::SherpaEngine::Moonshine,
+        SttEngine::Qwen3Asr => sherpa::SherpaEngine::Qwen3Asr,
+    };
+    sherpa::transcribe(engine, config, audio).await
+}
+
+/// Vocabulary terms every engine can accept: angle brackets and control characters (line
+/// breaks, NUL) are rejected by the cloud API or break the native string conversions.
+fn usable_terms(vocabulary: &[String]) -> impl Iterator<Item = &str> {
+    vocabulary.iter().map(|term| term.trim()).filter(|term| {
+        !term.is_empty() && !term.contains(|c: char| c == '<' || c == '>' || c.is_control())
+    })
+}
+
+/// Joins the usable terms that fit in `max_bytes`, for engines with a prompt budget.
+fn join_terms(vocabulary: &[String], separator: &str, max_bytes: usize) -> Option<String> {
+    let mut joined = String::new();
+    for term in usable_terms(vocabulary) {
+        let separator = if joined.is_empty() { "" } else { separator };
+        if joined.len() + separator.len() + term.len() > max_bytes {
+            continue;
         }
-        SttEngine::LocalWhisper => transcribe_local(model_path, samples, stt_language).await,
-        SttEngine::SenseVoice => {
-            sherpa::transcribe(
-                sherpa::SherpaEngine::SenseVoice,
-                model_path,
-                samples,
-                stt_language,
-            )
-            .await
-        }
-        SttEngine::Moonshine => {
-            sherpa::transcribe(
-                sherpa::SherpaEngine::Moonshine,
-                model_path,
-                samples,
-                stt_language,
-            )
-            .await
-        }
-        SttEngine::Qwen3Asr => {
-            sherpa::transcribe(
-                sherpa::SherpaEngine::Qwen3Asr,
-                model_path,
-                samples,
-                stt_language,
-            )
-            .await
-        }
+        joined.push_str(separator);
+        joined.push_str(term);
+    }
+    (!joined.is_empty()).then_some(joined)
+}
+
+fn validate_whisper_model_path(model_path: &str) -> Result<String, String> {
+    let canonical = validate_model_path(model_path)?;
+    match canonical.extension().and_then(|ext| ext.to_str()) {
+        Some("bin") => Ok(canonical.to_string_lossy().to_string()),
+        _ => Err("Whisper 模型路徑必須指向 .bin 檔案。".into()),
     }
 }
 
-/// Transcribe audio using local whisper.cpp via whisper-rs.
-async fn transcribe_local(
-    model_path: &str,
-    samples: &[f32],
-    stt_language: &str,
-) -> Result<String, String> {
-    use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+/// Returns the cached whisper context, loading it first if needed. Blocking: the cache stays
+/// locked during the load, so a concurrent caller waits and then reuses the result.
+fn whisper_context(model_path: &str) -> Result<Arc<whisper_rs::WhisperContext>, String> {
+    use whisper_rs::{WhisperContext, WhisperContextParameters};
 
-    let canonical = validate_model_path(model_path)?;
-    match canonical.extension().and_then(|ext| ext.to_str()) {
-        Some("bin") => {}
-        _ => return Err("Whisper 模型路徑必須指向 .bin 檔案。".into()),
+    let mut cache = LOCAL_WHISPER_CONTEXT
+        .lock()
+        .map_err(|e| format!("Local model cache lock poisoned: {e}"))?;
+    if let Some(cached) = cache
+        .as_ref()
+        .filter(|cached| cached.model_path == model_path)
+    {
+        return Ok(cached.context.clone());
     }
-    let model_path = canonical.to_string_lossy().to_string();
-    let samples: Vec<f32> = samples.to_vec();
-    let stt_language = stt_language.to_string();
+
+    #[cfg(feature = "local-stt-gpu")]
+    let mut context_params = WhisperContextParameters::default();
+    #[cfg(not(feature = "local-stt-gpu"))]
+    let context_params = WhisperContextParameters::default();
+    #[cfg(feature = "local-stt-gpu")]
+    {
+        context_params.use_gpu(true);
+    }
+    let context = Arc::new(
+        WhisperContext::new_with_params(model_path, context_params)
+            .map_err(|e| format!("Failed to load model: {e}"))?,
+    );
+    *cache = Some(LocalWhisperContextCache {
+        model_path: model_path.to_string(),
+        context: context.clone(),
+    });
+    Ok(context)
+}
+
+/// whisper.cpp keeps only the last 223 or so prompt tokens, which would drop the first terms.
+/// Chinese can take about one token per two bytes, so stay well below that.
+const WHISPER_PROMPT_MAX_BYTES: usize = 400;
+
+/// Transcribe audio using local whisper.cpp via whisper-rs.
+async fn transcribe_local(config: &SttConfig, samples: Audio) -> Result<String, String> {
+    use whisper_rs::{FullParams, SamplingStrategy};
+
+    let model_path = validate_whisper_model_path(&config.model_path)?;
+    let stt_language = config.language.clone();
+    let prompt = join_terms(&config.vocabulary, ", ", WHISPER_PROMPT_MAX_BYTES);
 
     tokio::task::spawn_blocking(move || {
-        let build_context = |path: &str| -> Result<Arc<WhisperContext>, String> {
-            #[cfg(feature = "local-stt-gpu")]
-            let mut context_params = WhisperContextParameters::default();
-            #[cfg(not(feature = "local-stt-gpu"))]
-            let context_params = WhisperContextParameters::default();
-            #[cfg(feature = "local-stt-gpu")]
-            {
-                context_params.use_gpu(true);
-            }
-            let ctx = WhisperContext::new_with_params(path, context_params)
-                .map_err(|e| format!("Failed to load model: {e}"))?;
-            Ok(Arc::new(ctx))
-        };
-
-        let ctx = {
-            let mut cache = LOCAL_WHISPER_CONTEXT
-                .lock()
-                .map_err(|e| format!("Local model cache lock poisoned: {e}"))?;
-            if let Some(ref cached) = *cache {
-                if cached.model_path == model_path {
-                    cached.context.clone()
-                } else {
-                    let loaded = build_context(&model_path)?;
-                    *cache = Some(LocalWhisperContextCache {
-                        model_path: model_path.clone(),
-                        context: loaded.clone(),
-                    });
-                    loaded
-                }
-            } else {
-                let loaded = build_context(&model_path)?;
-                *cache = Some(LocalWhisperContextCache {
-                    model_path: model_path.clone(),
-                    context: loaded.clone(),
-                });
-                loaded
-            }
-        };
-
+        let ctx = whisper_context(&model_path)?;
         let mut state = ctx
             .create_state()
             .map_err(|e| format!("State error: {e}"))?;
@@ -458,6 +628,9 @@ async fn transcribe_local(
         // Force transcription mode (never auto-translate to English).
         params.set_translate(false);
         params.set_language(normalize_stt_language(&stt_language));
+        if let Some(prompt) = &prompt {
+            params.set_initial_prompt(prompt);
+        }
         params.set_no_context(true);
         params.set_print_realtime(false);
         params.set_print_progress(false);
@@ -482,31 +655,6 @@ async fn transcribe_local(
     })
     .await
     .map_err(|e| format!("Blocking task panicked: {e}"))?
-}
-
-fn estimate_audio_levels(samples: &[f32]) -> (f32, f32) {
-    if samples.is_empty() {
-        return (0.0, 0.0);
-    }
-    let mut sum_sq = 0.0f64;
-    let mut peak = 0.0f32;
-    for sample in samples {
-        let amp = sample.abs();
-        sum_sq += (amp as f64) * (amp as f64);
-        if amp > peak {
-            peak = amp;
-        }
-    }
-    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
-    (rms, peak)
-}
-
-fn is_effective_silence(samples: &[f32]) -> bool {
-    if samples.is_empty() {
-        return true;
-    }
-    let (rms, peak) = estimate_audio_levels(samples);
-    rms < 0.0025 && peak < 0.015
 }
 
 /// Drops transcripts that are nothing but a short bracketed credit or sign-off, which speech
@@ -587,22 +735,19 @@ fn normalize_stt_language(language: &str) -> Option<&'static str> {
 }
 
 const DEFAULT_OPENAI_STT_MODEL: &str = "gpt-transcribe";
-const OPENAI_MINI_STT_MODEL: &str = "gpt-4o-mini-transcribe";
+const OPENAI_TRANSCRIPTION_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
+/// The API documents no maximum but asks for short keyword lists.
+const OPENAI_MAX_KEYWORDS: usize = 100;
 
 fn normalize_openai_stt_model(model: &str) -> Result<&'static str, String> {
     match model.trim() {
-        "" | "openai-whisper-api" | "whisper-1" => Ok(DEFAULT_OPENAI_STT_MODEL),
-        DEFAULT_OPENAI_STT_MODEL => Ok(DEFAULT_OPENAI_STT_MODEL),
-        OPENAI_MINI_STT_MODEL => Ok(OPENAI_MINI_STT_MODEL),
+        // Saved names of retired models are upgraded.
+        ""
+        | "openai-whisper-api"
+        | "whisper-1"
+        | "gpt-4o-mini-transcribe"
+        | DEFAULT_OPENAI_STT_MODEL => Ok(DEFAULT_OPENAI_STT_MODEL),
         unsupported => Err(format!("Unsupported OpenAI STT model: {unsupported}")),
-    }
-}
-
-fn openai_language_field(model: &str) -> &'static str {
-    if model == DEFAULT_OPENAI_STT_MODEL {
-        "languages[]"
-    } else {
-        "language"
     }
 }
 
@@ -612,23 +757,38 @@ fn parse_openai_transcription_response(body: &str) -> Result<String, String> {
     parsed["text"]
         .as_str()
         .map(str::to_string)
-        .ok_or_else(|| format!("Unexpected response format: {body}"))
+        .ok_or_else(|| "Unexpected response format".to_string())
+}
+
+const ERROR_DETAIL_MAX_CHARS: usize = 200;
+
+/// The message stays on screen, so keep only the API's explanation and not the whole body.
+fn openai_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    let detail: String = parsed
+        .as_ref()
+        .and_then(|value| value["error"]["message"].as_str())
+        .unwrap_or_default()
+        .chars()
+        .take(ERROR_DETAIL_MAX_CHARS)
+        .collect();
+    if detail.is_empty() {
+        format!("OpenAI transcription error ({status})")
+    } else {
+        format!("OpenAI transcription error ({status}): {detail}")
+    }
 }
 
 /// The API rejects uploads above 25 MB (about 13 minutes of 16 kHz WAV audio).
 const OPENAI_SEGMENT_SECONDS: (usize, usize) = (540, 600);
 
 /// Call the OpenAI transcription API for one final transcript.
-async fn transcribe_openai(
-    api_key: &str,
-    model: &str,
-    samples: &[f32],
-    stt_language: &str,
-) -> Result<String, String> {
-    let model = normalize_openai_stt_model(model)?;
+async fn transcribe_openai(config: &SttConfig, samples: &[f32]) -> Result<String, String> {
+    let api_key = get_stt_api_key()?;
+    let model = normalize_openai_stt_model(&config.model_path)?;
     let mut transcript = String::new();
     for segment in sherpa::split_segments(samples, OPENAI_SEGMENT_SECONDS) {
-        let text = transcribe_openai_segment(api_key, model, segment, stt_language).await?;
+        let text = transcribe_openai_segment(&api_key, model, segment, config).await?;
         sherpa::append_segment_text(&mut transcript, text.trim());
     }
     Ok(transcript)
@@ -636,9 +796,9 @@ async fn transcribe_openai(
 
 async fn transcribe_openai_segment(
     api_key: &str,
-    model: &str,
+    model: &'static str,
     samples: &[f32],
-    stt_language: &str,
+    config: &SttConfig,
 ) -> Result<String, String> {
     let wav_data = encode_wav(samples);
 
@@ -654,15 +814,18 @@ async fn transcribe_openai_segment(
         .map_err(|e| format!("Failed to create multipart: {e}"))?;
 
     let mut form = reqwest::multipart::Form::new()
-        .text("model", model.to_string())
+        .text("model", model)
         .part("file", part);
-    if let Some(language) = normalize_stt_language(stt_language) {
-        form = form.text(openai_language_field(model), language.to_string());
+    if let Some(language) = normalize_stt_language(&config.language) {
+        form = form.text("languages[]", language);
+    }
+    for keyword in usable_terms(&config.vocabulary).take(OPENAI_MAX_KEYWORDS) {
+        form = form.text("keywords[]", keyword.to_string());
     }
 
     let audio_seconds = samples.len() as u64 / TARGET_SAMPLE_RATE as u64;
     let resp = HTTP_CLIENT
-        .post("https://api.openai.com/v1/audio/transcriptions")
+        .post(OPENAI_TRANSCRIPTION_URL)
         .timeout(Duration::from_secs(60 + audio_seconds / 5))
         .header("Authorization", format!("Bearer {api_key}"))
         .multipart(form)
@@ -677,7 +840,7 @@ async fn transcribe_openai_segment(
         .map_err(|e| format!("Failed to read response: {e}"))?;
 
     if !status.is_success() {
-        return Err(format!("OpenAI transcription error ({}): {}", status, body));
+        return Err(openai_error_message(status, &body));
     }
 
     parse_openai_transcription_response(&body)
@@ -735,35 +898,131 @@ mod tests {
     }
 
     #[test]
-    fn openai_stt_legacy_models_upgrade_to_default() {
-        for model in ["", "openai-whisper-api", "whisper-1"] {
+    fn openai_stt_retired_models_upgrade_to_default() {
+        for model in [
+            "",
+            "openai-whisper-api",
+            "whisper-1",
+            "gpt-4o-mini-transcribe",
+            DEFAULT_OPENAI_STT_MODEL,
+        ] {
             assert_eq!(
                 normalize_openai_stt_model(model).unwrap(),
                 DEFAULT_OPENAI_STT_MODEL
             );
         }
-    }
-
-    #[test]
-    fn openai_stt_models_are_allowlisted() {
-        assert_eq!(
-            normalize_openai_stt_model(DEFAULT_OPENAI_STT_MODEL).unwrap(),
-            DEFAULT_OPENAI_STT_MODEL
-        );
-        assert_eq!(
-            normalize_openai_stt_model(OPENAI_MINI_STT_MODEL).unwrap(),
-            OPENAI_MINI_STT_MODEL
-        );
         assert!(normalize_openai_stt_model("unknown-model").is_err());
     }
 
     #[test]
-    fn openai_stt_language_field_matches_model_contract() {
+    fn vocabulary_drops_rejected_terms_and_respects_the_budget() {
+        let vocabulary: Vec<String> = [
+            " Tauri ", "", "a<b", "c>d", "e\nf", "g\0h", "語音", "NeuroPen",
+        ]
+        .iter()
+        .map(|term| term.to_string())
+        .collect();
+
         assert_eq!(
-            openai_language_field(DEFAULT_OPENAI_STT_MODEL),
-            "languages[]"
+            usable_terms(&vocabulary).collect::<Vec<_>>(),
+            ["Tauri", "語音", "NeuroPen"]
         );
-        assert_eq!(openai_language_field(OPENAI_MINI_STT_MODEL), "language");
+        assert_eq!(join_terms(&vocabulary, ",", 12).unwrap(), "Tauri,語音");
+        // An over-budget term is skipped, not a reason to drop the ones after it.
+        assert_eq!(join_terms(&vocabulary, ",", 4), None);
+        let long_first = ["a-very-long-term".to_string(), "Rust".to_string()];
+        assert_eq!(join_terms(&long_first, ",", 8).unwrap(), "Rust");
+        assert_eq!(join_terms(&[], ",", 100), None);
+    }
+
+    fn failed_slot(engine: SttEngine) -> RetainedSlot {
+        let slot = Mutex::new(None);
+        retain_audio(&slot, Arc::new(vec![0.5]), &engine);
+        slot
+    }
+
+    #[test]
+    fn audio_is_retained_after_failure_and_dropped_after_success() {
+        let slot = failed_slot(SttEngine::OpenAi);
+
+        assert!(settle_retained_audio(&slot, false).is_some());
+        assert!(settle_retained_audio(&slot, true).is_none());
+        // Discarded while a retry was running: a later failure cannot offer it again.
+        assert!(settle_retained_audio(&slot, false).is_none());
+    }
+
+    #[test]
+    fn only_a_successfully_started_recording_drops_retained_audio() {
+        let slot = failed_slot(SttEngine::OpenAi);
+        let mut capture: Option<()> = None;
+
+        assert!(begin_capture(&mut capture, &slot, || Err("no device".into())).is_err());
+        assert!(lock_retained(&slot).is_some());
+        assert!(begin_capture(&mut capture, &slot, || Ok(())).is_ok());
+        assert!(lock_retained(&slot).is_none());
+        assert!(begin_capture(&mut capture, &slot, || Ok(())).is_err());
+    }
+
+    #[test]
+    fn retry_excludes_recording_and_other_transcriptions() {
+        let slot = failed_slot(SttEngine::OpenAi);
+        let transcribing = AtomicBool::new(false);
+        let retry = |recording| claim_retry(recording, &transcribing, &slot, &SttEngine::OpenAi);
+
+        assert!(retry(true).is_err());
+        assert!(!transcribing.load(Ordering::SeqCst));
+        assert!(retry(false).unwrap().is_some());
+        assert!(retry(false).is_err());
+
+        transcribing.store(false, Ordering::SeqCst);
+        *lock_retained(&slot) = None;
+        assert!(retry(false).is_err());
+        assert!(!transcribing.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stale_expiry_keeps_newer_audio_and_running_retries() {
+        let slot = failed_slot(SttEngine::OpenAi);
+        let older = settle_retained_audio(&slot, false).unwrap();
+
+        claim_retry(false, &AtomicBool::new(false), &slot, &SttEngine::OpenAi).unwrap();
+        assert!(!expire_retained_audio(&slot, older));
+        let newer = settle_retained_audio(&slot, false).unwrap();
+        assert!(!expire_retained_audio(&slot, older));
+        assert!(expire_retained_audio(&slot, newer));
+        assert!(lock_retained(&slot).is_none());
+    }
+
+    #[test]
+    fn audio_recorded_for_a_local_engine_is_never_retried_in_the_cloud() {
+        let transcribing = AtomicBool::new(false);
+        let slot = failed_slot(SttEngine::LocalWhisper);
+
+        let local = claim_retry(false, &transcribing, &slot, &SttEngine::Qwen3Asr);
+        assert!(local.unwrap().is_some());
+        transcribing.store(false, Ordering::SeqCst);
+        let cloud = claim_retry(false, &transcribing, &slot, &SttEngine::OpenAi);
+        assert!(cloud.unwrap().is_none());
+        assert!(lock_retained(&slot).is_none());
+        assert!(!transcribing.load(Ordering::SeqCst));
+
+        let slot = failed_slot(SttEngine::OpenAi);
+        let to_local = claim_retry(false, &transcribing, &slot, &SttEngine::Moonshine);
+        assert!(to_local.unwrap().is_some());
+    }
+
+    #[test]
+    fn openai_errors_show_only_the_truncated_api_message() {
+        let status = reqwest::StatusCode::BAD_REQUEST;
+        let body =
+            serde_json::json!({ "error": { "message": "錯".repeat(500) }, "echo": "secret" });
+        let message = openai_error_message(status, &body.to_string());
+        assert!(message.ends_with(&"錯".repeat(ERROR_DETAIL_MAX_CHARS)));
+        assert!(!message.contains(&"錯".repeat(ERROR_DETAIL_MAX_CHARS + 1)));
+        assert_eq!(
+            openai_error_message(status, "<html>secret</html>"),
+            "OpenAI transcription error (400 Bad Request)"
+        );
     }
 
     #[test]

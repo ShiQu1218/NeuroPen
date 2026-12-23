@@ -148,6 +148,7 @@ export default function SettingsSttSection({
           <div className="space-y-1">
             <label className="font-medium">{t("settings.stt.modelLabel")}</label>
             <select
+              id="stt-model"
               className="w-full input-field px-3 py-2"
               value={draftSttModelChoice}
               onChange={(event) => onSttModelChoiceChange(event.target.value)}
@@ -215,6 +216,8 @@ export default function SettingsSttSection({
             )}
             <div className="flex gap-2">
               <input
+                id="stt-api-key"
+                aria-label={t("settings.stt.sttApiKeyLabel")}
                 type="password"
                 className="flex-1 input-field px-3 py-2 font-mono text-xs"
                 value={sttApiKeyInput}
@@ -341,10 +344,12 @@ export default function SettingsSttSection({
           value={draftVocabularyTerms}
           onChange={(event) => onVocabularyTermsDraftChange(event.target.value)}
           placeholder={t("settings.stt.vocabularyPlaceholder")}
+          aria-describedby="stt-vocabulary-cloud-hint"
         />
+        <p id="stt-vocabulary-cloud-hint" className="text-xs text-zinc-500">{t("settings.stt.vocabularyCloudHint")}</p>
       </div>
 
-      <div className="settings-card space-y-3">
+      <div id="stt-model-downloads" tabIndex={-1} className="settings-card space-y-3">
         <div>
           <label className="font-medium">{t("settings.stt.modelDownloadTitle")}</label>
           <p className="mt-1 text-xs text-zinc-500">{t("settings.stt.modelDownloadHint")}</p>

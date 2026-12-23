@@ -22,7 +22,7 @@
     "build:bundle:local-stt": "powershell -ExecutionPolicy Bypass -File scripts/local-build.ps1 -Bundle -LocalStt",
     "build:bundle:gpu": "powershell -ExecutionPolicy Bypass -File scripts/local-build.ps1 -Bundle -Gpu",
     "test": "cargo test --quiet --manifest-path src-tauri\\Cargo.toml",
-    "test:dictation": "node --test scripts/test-dictation.cjs",
+    "test:dictation": "node --test scripts/test-dictation.cjs scripts/test-setup-guide.cjs",
     "check": "npm run build && npm run test:dictation && npm run test",
     "preview": "vite preview",
     "tauri": "tauri",

@@ -122,7 +122,7 @@ NeuroPen 主打的是「在任何 app 裡直接工作」，所以輸出安全和
 3. 注入前再次驗證焦點視窗未變更。
 4. 注入結果後還原原始剪貼簿。
 
-若處理期間焦點改變，系統會取消注入並還原剪貼簿，避免結果貼到錯誤位置。
+若處理期間焦點改變，系統會取消注入、還原剪貼簿，並在預覽視窗顯示文字，避免貼到錯誤位置或遺失內容。
 
 ---
 
@@ -144,7 +144,7 @@ NeuroPen 主打的是「在任何 app 裡直接工作」，所以輸出安全和
 
 | Provider | Type | Notes |
 |----------|------|-------|
-| OpenAI | Cloud | GPT-4o, GPT-4, GPT-3.5 等 |
+| OpenAI | Cloud | GPT-6 Luna（預設）及其他 GPT 模型 |
 | Gemini | Cloud | Google Gemini 系列 |
 | Claude | Cloud | Anthropic Claude 系列 |
 | Grok | Cloud | xAI Grok 系列 |
@@ -207,7 +207,6 @@ NeuroPen 會在按住熱鍵時錄音，放開後只送出一次最終轉錄，�
 | Engine | Type | Notes |
 |--------|------|-------|
 | OpenAI GPT Transcribe | Cloud | 預設高準確度選項，需要 API Key |
-| OpenAI GPT-4o Mini Transcribe | Cloud | 較低成本選項，需要 API Key |
 | Local Whisper | Local | 透過 whisper-rs / whisper.cpp，支援 CPU 與 GPU (Vulkan) |
 | SenseVoice | Local | 本地 STT，多語辨識，支援 zh/en/ja/ko/yue |
 | Moonshine | Local | 輕量英文本地 STT，偏重速度 |
@@ -619,11 +618,10 @@ CI 完成後會在 **Releases** 頁面建立包含安裝檔的 Draft Release。
 | Problem | Solution |
 |---------|----------|
 | 更新後 UI 沒變 | 確認執行的是 `src-tauri/target/release/neuropen.exe`，或重新安裝 NSIS 包覆蓋舊版 |
-| 本地 Whisper 顯示未啟用 | 需以 `--features local-stt` 或 `--features local-stt-gpu` 重新建置 |
 | Ollama 無法連線 | 確認 Ollama 正在執行且 `localhost:11434` 可存取，模型名稱與已安裝模型一致 |
 | llama.cpp 無法連線 | 確認 `llama-server` 正在執行且 `localhost:8080/v1/chat/completions` 可連線，模型名稱需與 server 載入的 model alias 一致 |
 | LM Studio 無法連線 | 確認 LM Studio local server 已啟用且 `localhost:1234/v1/chat/completions` 可連線，模型名稱需與目前提供的 model id 一致 |
-| 取代失敗 / 焦點錯誤 | NeuroPen 僅對快捷鍵觸發時的焦點視窗注入；若焦點在處理期間改變，會取消並警告 |
+| 取代失敗 / 焦點錯誤 | NeuroPen 僅對快捷鍵觸發時的焦點視窗注入；若焦點在處理期間改變，文字會改在預覽視窗顯示 |
 | Quick Action 圖示未出現 | 部分應用（遊戲、自繪介面）不支援 UI Automation API，改用「選取語音指令 (B2)」路徑 |
 | 模擬輸入被封鎖 | 部分 Electron app / 遊戲封鎖 Ctrl+V 模擬，請手動貼上 |
 
@@ -635,6 +633,7 @@ CI 完成後會在 **Releases** 頁面建立包含安裝檔的 Draft Release。
 - **剪貼簿保護**：操作前暫存、操作後還原，不污染使用者剪貼簿內容
 - **安全儲存**：API Key 使用 Windows Credential Manager (keyring) 加密儲存
 - **無後台上傳**：所有 AI 呼叫僅在使用者主動觸發時發生
+- **專業詞彙**：選用雲端語音引擎時，詞彙庫（可能包含客戶或病患姓名）會以辨識關鍵字傳送給 OpenAI
 
 
 ---

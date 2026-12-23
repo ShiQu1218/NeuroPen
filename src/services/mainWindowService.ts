@@ -146,8 +146,8 @@ export const mainWindowService = {
   changeHotkey: (hotkeyStr: string) => invoke<void>("change_hotkey", { hotkeyStr }),
   changeScreenshotHotkey: (hotkeyStr: string) => invoke<void>("change_screenshot_hotkey", { hotkeyStr }),
   changeDialogHotkey: (hotkeyStr: string) => invoke<void>("change_dialog_hotkey", { hotkeyStr }),
-  setRuntimeSttConfig: (engine: string, modelPath: string, sttLanguage: string) =>
-    invoke<void>("set_runtime_stt_config", { engine, modelPath, sttLanguage }),
+  setRuntimeSttConfig: (engine: string, modelPath: string, sttLanguage: string, vocabulary: string[]) =>
+    invoke<void>("set_runtime_stt_config", { engine, modelPath, sttLanguage, vocabulary }),
   setAudioDevice: (name: string) => invoke<void>("set_audio_device", { name }),
   stopRecording: (engine: string, modelPath: string, sttLanguage: string) =>
     invoke<void>("stop_recording", { engine, modelPath, sttLanguage }),
@@ -155,6 +155,8 @@ export const mainWindowService = {
   hasSttApiKey: () => invoke<boolean>("has_stt_api_key"),
   startRecording: () => invoke<void>("start_recording"),
   cancelRecording: () => invoke<void>("cancel_recording"),
+  retryTranscription: () => invoke<void>("retry_transcription"),
+  discardFailedRecording: () => invoke<void>("discard_failed_recording"),
   clearConversation: () => invoke<void>("clear_conversation"),
   cancelLlmRequest: (requestId: string) =>
     invoke<boolean>("cancel_llm_request", { requestId }),

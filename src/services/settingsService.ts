@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { LocalSttModel, LocalTtsModel, RegisteredHotkeys } from "../components/settings/settingsShared";
-import type { LlmProvider, SttLanguage } from "../store/useAppStore";
+import { useAppStore, type LlmProvider, type SttLanguage } from "../store/useAppStore";
 
 export interface SttCapabilities {
   openAiAvailable: boolean;
@@ -65,6 +65,8 @@ export const settingsService = {
       engine: config.engine,
       modelPath: config.modelPath,
       sttLanguage: config.sttLanguage,
+      // The command replaces the whole runtime config, so the terms must ride along.
+      vocabulary: useAppStore.getState().vocabularyTerms,
     }),
   listLocalSttModels: () => invoke<LocalSttModel[]>(SETTINGS_COMMANDS.listLocalSttModels),
   installLocalSttModel: (modelId: string) => invoke<void>(SETTINGS_COMMANDS.installLocalSttModel, { modelId }),

@@ -18,7 +18,7 @@ pub fn set_stt_api_key(key: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn has_stt_api_key() -> bool {
+pub fn has_stt_api_key() -> Result<bool, String> {
     stt::has_stt_api_key()
 }
 

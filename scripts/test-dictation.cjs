@@ -8,7 +8,9 @@ const ts = require("typescript");
 const root = path.resolve(__dirname, "..");
 const compile = (filename) => ts.transpileModule(
   fs.readFileSync(filename, "utf8").replaceAll("import.meta.env.DEV", "false"),
-  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } },
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+    // Without the file name, the jsx option makes .ts files parse as TSX.
+    fileName: filename },
 ).outputText;
 
 // Use the existing TypeScript dependency; no test runner or browser is required.
@@ -30,7 +32,7 @@ async function until(predicate) {
 
 async function controllerHarness(mode = "hold", overrides = {}) {
   const listeners = new Map();
-  const calls = { start: 0, stop: 0, cancel: 0, restored: [] };
+  const calls = { start: 0, stop: 0, cancel: 0, restored: [], retry: 0, discarded: 0, emitted: [], forced: [] };
   const state = {
     recordingMode: mode, sttEnabled: true, selectionEnabled: true,
     sttEngine: "openAi", sttModelPath: "gpt-transcribe", sttLanguage: "auto",
@@ -40,11 +42,13 @@ async function controllerHarness(mode = "hold", overrides = {}) {
     setSttError(value) { state.sttError = value; },
   };
   const service = {
-    hasSttApiKey: async () => true,
+    hasSttApiKey: async () => (overrides.hasKey ? overrides.hasKey() : true),
     startRecording: async () => { calls.start++; await overrides.start?.(); },
     stopRecording: async () => { calls.stop++; await overrides.stop?.(); },
     cancelRecording: async () => { calls.cancel++; await overrides.cancel?.(); },
     restoreClipboard: async (id) => { calls.restored.push(id); },
+    retryTranscription: async () => { calls.retry++; await overrides.retry?.(); },
+    discardFailedRecording: async () => { calls.discarded++; },
   };
   const store = Object.assign((selector) => selector(state), { getState: () => state });
   let setup;
@@ -55,12 +59,16 @@ async function controllerHarness(mode = "hold", overrides = {}) {
     "@tauri-apps/api/webviewWindow": { WebviewWindow: { getByLabel: async () => null } },
     "@tauri-apps/api/event": {
       listen: async (event, handler) => { listeners.set(event, handler); return () => listeners.delete(event); },
-      emit: async () => {},
+      emit: async (event, payload) => {
+        calls.emitted.push(event);
+        if (payload?.force) calls.forced.push(payload.message);
+      },
     },
     "../i18n": { useI18n: () => ({ t: (key) => key }) },
     "../store/useAppStore": { useAppStore: store, resolveSttModelReference: (_, value) => value },
     "../services/mainWindowService": { mainWindowService: service },
     "../utils/previewWindow": {},
+    ...overrides.mocks,
     "../utils/appText": { normalizeSttEngine: (value) => value, normalizeSttLanguage: (value) => value },
     "../utils/preferenceLearning": {},
     "./mainWindow/controllerHelpers": {
@@ -89,8 +97,8 @@ async function controllerHarness(mode = "hold", overrides = {}) {
   return {
     calls, state, cleanup, takeRecording: () => takeRecording(), isBusy: () => isBusy(),
     event: (name, payload = {}) => listeners.get(name)({ payload }),
-    press: (sessionId = 42, selectedText = null) => listeners.get("neuropen://mode-start")({
-      payload: { has_selection: !!selectedText, selected_text: selectedText, sessionId },
+    press: (sessionId = 42, selectedText = null, inOwnSettings = false) => listeners.get("neuropen://mode-start")({
+      payload: { has_selection: !!selectedText, selected_text: selectedText, sessionId, inOwnSettings },
     }),
     release: () => listeners.get("neuropen://hotkey-release")({ payload: {} }),
   };
@@ -270,6 +278,279 @@ test("the selection captured at the start survives later selection changes", asy
   h.cleanup();
 });
 
+async function failedRecordingHarness(overrides) {
+  const h = await controllerHarness("hold", overrides);
+  await h.press(42, "original text");
+  await h.release();
+  h.fail = (canRetry = true) => h.event("stt://error", { message: "offline", canRetry });
+  h.retry = () => h.event("neuropen://recording-retry");
+  await h.fail();
+  return h;
+}
+
+test("a retry goes to the original target and selection, even after a double click", async () => {
+  const h = await failedRecordingHarness();
+  assert.equal(h.isBusy(), false, "an open retry offer must not pause quick actions");
+  await Promise.all([h.retry(), h.retry()]);
+  assert.equal(h.calls.retry, 1);
+  const recording = h.takeRecording();
+  assert.equal(recording.focusSessionId, 42);
+  assert.equal(recording.selectedText, "original text");
+  assert.equal(h.isBusy(), false);
+  assert.deepEqual(h.calls.restored, []);
+  h.cleanup();
+});
+
+test("the offer survives a retry that fails again or is rejected", async () => {
+  let rejected = false;
+  const h = await failedRecordingHarness({
+    retry: () => { if (!rejected) { rejected = true; throw new Error("busy"); } },
+  });
+  await h.retry();
+  assert.match(h.state.sttError, /busy/);
+  assert.ok(h.calls.emitted.includes("neuropen://recording-retry-rejected"));
+  await h.retry();
+  await h.fail();
+  await h.retry();
+  assert.equal(h.calls.retry, 3);
+  assert.equal(h.takeRecording()?.focusSessionId, 42);
+  assert.equal(h.takeRecording(), undefined);
+  h.cleanup();
+});
+
+test("dismissing discards the audio once and restores the clipboard", async () => {
+  const h = await failedRecordingHarness();
+  await h.event("neuropen://recording-dismiss");
+  await h.event("neuropen://recording-dismiss");
+  await h.retry();
+  assert.equal(h.calls.discarded, 1);
+  assert.equal(h.calls.retry, 0);
+  assert.deepEqual(h.calls.restored, [42]);
+  assert.equal(h.isBusy(), false);
+  h.cleanup();
+});
+
+test("a new recording drops the kept target", async () => {
+  const h = await failedRecordingHarness();
+  await h.press(99);
+  await h.retry();
+  await h.release();
+  await h.retry();
+  assert.equal(h.calls.retry, 0);
+  assert.equal(h.takeRecording()?.focusSessionId, 99);
+  assert.equal(h.takeRecording(), undefined);
+  h.cleanup();
+});
+
+test("vocabulary reaches the runtime speech config at startup and on change", async () => {
+  const sent = [];
+  const state = { sttEngine: "openAi", sttModelPath: "m", sttLanguage: "auto", vocabularyTerms: ["NeuroPen"],
+    hotkey: "h", screenshotHotkey: "s", dialogHotkey: "d" };
+  const mocks = {
+    "../../services/mainWindowService": { mainWindowService: {
+      getRegisteredHotkeys: async () => ({ triggerHotkey: "h", screenshotHotkey: "s", dialogHotkey: "d" }),
+      setRuntimeSttConfig: async (...args) => { sent.push(args[3]); },
+      setAudioDevice: async () => {},
+    } },
+    "../../store/useAppStore": {
+      useAppStore: { getState: () => state, persist: { hasHydrated: () => true } },
+      resolveSttModelReference: (_, value) => value,
+    },
+    "../../utils/appText": { normalizeSttEngine: (value) => value, normalizeSttLanguage: (value) => value },
+    "../../utils/settingsSync": { applySettingsToStore: (payload) => Object.assign(state, payload) },
+    "../../utils/windowLifecycle": { preventCloseDestroy() {}, hideWindowByLabel: async () => {} },
+  };
+  const filename = path.join(root, "src/hooks/mainWindow/controllerHelpers.ts");
+  const module = { exports: {} };
+  vm.runInNewContext(compile(filename), {
+    module, exports: module.exports, console, setTimeout: () => 0,
+    // Imports unrelated to speech settings get an inert stand-in.
+    require: (id) => mocks[id] ?? new Proxy({}, { get: () => () => Promise.resolve() }),
+  }, { filename });
+  await module.exports.initializeMainWindowRuntime();
+  module.exports.applySettingsSavedPayload({ vocabularyTerms: [] }, (key) => key, () => {});
+  assert.deepEqual(sent, [["NeuroPen"], []]);
+});
+
+for (const [name, overrides, settings, reason] of [
+  ["the microphone cannot start", { start: () => { throw new Error("no microphone"); } }, {}, /no microphone/],
+  ["the API key is missing", { hasKey: () => false }, {}, /setupSttApiKey/],
+  ["the credential store is unreadable", { hasKey: () => { throw new Error("store locked"); } }, {}, /store locked/],
+  ["speech input is disabled", {}, { sttEnabled: false }, /sttFeatureDisabled/],
+]) {
+  test(`a forced message reports that ${name}, and the next press still works`, async () => {
+    const h = await controllerHarness("hold", overrides);
+    Object.assign(h.state, settings);
+    await h.press();
+    await h.release();
+    assert.equal(h.state.isRecording, false);
+    assert.equal(h.calls.stop, 0);
+    assert.equal(h.calls.forced.length, 1);
+    assert.match(h.calls.forced[0], reason);
+    await h.press();
+    await h.release();
+    assert.equal(h.calls.forced.length, 2);
+    h.cleanup();
+  });
+}
+
+test("a retry remembers that its recording was incognito", async () => {
+  const h = await controllerHarness();
+  h.state.incognito = true;
+  await h.press();
+  await h.release();
+  await h.event("stt://error", { message: "offline", canRetry: true });
+  h.state.incognito = false;
+  await h.event("neuropen://recording-retry");
+  assert.equal(h.takeRecording().incognito, true);
+  h.cleanup();
+});
+
+test("an expired retry releases the target and restores the clipboard", async () => {
+  const h = await failedRecordingHarness();
+  await h.event("stt://retry-expired");
+  await h.retry();
+  assert.equal(h.calls.retry, 0);
+  assert.deepEqual(h.calls.restored, [42]);
+  assert.equal(h.isBusy(), false);
+  h.cleanup();
+});
+
+test("a retry that can no longer be repeated is announced and released", async () => {
+  const h = await failedRecordingHarness();
+  await h.retry();
+  await h.fail(false);
+  await h.retry();
+  assert.equal(h.calls.retry, 1);
+  assert.equal(h.calls.forced.length, 1);
+  assert.equal(h.isBusy(), false);
+  h.cleanup();
+});
+
+test("a recording remembers that the Settings window was its target", async () => {
+  const h = await controllerHarness();
+  await h.press(42, null, true);
+  await h.release();
+  assert.equal(h.takeRecording().inOwnSettings, true);
+  h.cleanup();
+});
+
+/** Runs the real indicator with minimal hooks; `text` and `buttons` read the latest render. */
+async function indicatorHarness() {
+  const listeners = new Map();
+  const slots = [];
+  const effects = [];
+  const timers = new Map();
+  const window = { visible: false, sent: [] };
+  let cursor = 0;
+  let mounted = false;
+  let nextTimer = 0;
+  const slot = (initial) => {
+    const index = cursor++;
+    if (!(index in slots)) slots[index] = initial;
+    return index;
+  };
+  const jsx = (type, props) => ({ type, props });
+  const mocks = {
+    react: {
+      useState: (initial) => {
+        const index = slot(initial);
+        return [slots[index], (value) => { slots[index] = typeof value === "function" ? value(slots[index]) : value; }];
+      },
+      useRef: (initial) => slots[slot({ current: initial })],
+      useEffect: (fn) => { if (!mounted) effects.push(fn); },
+    },
+    "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "fragment" },
+    "@tauri-apps/api/event": {
+      listen: async (event, handler) => { listeners.set(event, handler); return () => {}; },
+      emit: async (event) => { window.sent.push(event); },
+    },
+    "@tauri-apps/api/window": {
+      currentMonitor: async () => null,
+      getCurrentWindow: () => ({
+        show: async () => { window.visible = true; },
+        hide: async () => { window.visible = false; },
+        outerSize: async () => ({}),
+      }),
+    },
+    "@tauri-apps/api/dpi": {},
+    "../i18n": { useI18n: () => ({ t: (key, params) => (params ? `${key} ${params.reason}` : key) }) },
+    "../store/useAppStore": { useAppStore: () => () => {} },
+  };
+  const filename = path.join(root, "src/components/RecordingIndicator.tsx");
+  const module = { exports: {} };
+  vm.runInNewContext(compile(filename), {
+    module, exports: module.exports, require: (id) => mocks[id], console,
+    setTimeout: (fn, ms) => { timers.set(++nextTimer, { fn, ms }); return nextTimer; },
+    clearTimeout: (id) => { timers.delete(id); },
+  }, { filename });
+  const nodes = () => {
+    cursor = 0;
+    const found = [];
+    const walk = (node) => {
+      if (Array.isArray(node)) return node.forEach(walk);
+      if (!node || typeof node !== "object") return;
+      found.push(node);
+      walk(node.props.children);
+    };
+    walk(module.exports.default());
+    return found;
+  };
+  nodes();
+  mounted = true;
+  effects.forEach((fn) => fn());
+  await until(() => listeners.has("stt://retry-expired"));
+  const buttons = () => nodes().filter((node) => node.type === "button");
+  return {
+    window,
+    emit: (event, payload = {}) => listeners.get(event)({ payload }),
+    text: () => nodes().find((node) => node.props.role === "status").props.children,
+    buttons: () => buttons().map((node) => node.props.children),
+    click: (label) => buttons().find((node) => node.props.children === label).props.onClick(),
+    elapse: () => {
+      for (const [id, timer] of [...timers]) { timers.delete(id); timer.fn(); }
+    },
+    delays: () => [...timers.values()].map((timer) => timer.ms),
+  };
+}
+
+const offer = ["recording.retry", "recording.dismiss"];
+
+test("the indicator shows forced messages over a retry offer, then returns to it", async () => {
+  const h = await indicatorHarness();
+  await h.emit("stt://error", { message: "offline", canRetry: true });
+  await h.emit("neuropen://status", { message: "idle" });
+  assert.equal(h.text(), "status.sttError offline");
+  await h.emit("neuropen://status", { message: "no microphone", force: true });
+  await h.emit("neuropen://status", { message: "idle" });
+  assert.equal(h.text(), "no microphone");
+  assert.deepEqual(h.buttons(), offer);
+  h.elapse();
+  assert.equal(h.text(), "status.sttError offline");
+  assert.deepEqual(h.buttons(), offer);
+  assert.equal(h.window.visible, true);
+});
+
+test("the indicator keeps a final failure readable", async () => {
+  const h = await indicatorHarness();
+  await h.emit("stt://error", { message: "refused", canRetry: false });
+  await h.emit("neuropen://status", { message: "refused", force: true });
+  await h.emit("neuropen://status", { message: "idle" });
+  assert.equal(h.text(), "refused");
+  assert.deepEqual(h.buttons(), []);
+  assert.deepEqual(h.delays(), [6000]);
+  h.elapse();
+  assert.equal(h.window.visible, false);
+});
+
+test("the indicator withdraws an expired offer", async () => {
+  const h = await indicatorHarness();
+  await h.emit("stt://error", { message: "offline", canRetry: true });
+  await h.emit("stt://retry-expired");
+  assert.deepEqual(h.buttons(), []);
+  assert.equal(h.window.visible, false);
+});
+
 async function routerHarness(settings = {}, overrides = {}) {
   const calls = { injected: [], previews: [], history: [], restored: 0, llm: [], routedSelection: undefined };
   const state = {
@@ -330,6 +611,7 @@ async function routerHarness(settings = {}, overrides = {}) {
     safeRegister: async (_, handler) => { onFinal = handler; },
     t: (key) => key, setStatusMsg() {}, setSttError() {},
     takeRecording: () => overrides.recording ?? { focusSessionId: 42, selectedText: "" },
+    isSettingsFieldFocused: () => overrides.settingsField ?? false,
   });
   return { calls, state, final: (text) => onFinal({ payload: { text } }) };
 }
@@ -356,6 +638,40 @@ for (const [name, overrides] of [
     assert.equal(h.calls.previews[0].text, "keep me");
     assert.deepEqual(h.calls.history, ["keep me"]);
     assert.equal(h.calls.restored, 1);
+  });
+}
+
+test("dictation into our Settings window is pasted even in preview mode", async () => {
+  for (const modeAStreamOutput of [false, true]) {
+    const h = await routerHarness(
+      { outputMode: "PreviewStream", modeAStreamOutput, translationTarget: "en", sttOutputStrategy: "llmRefine" },
+      { settingsField: true, recording: { focusSessionId: 42, selectedText: "", inOwnSettings: true, incognito: true } },
+    );
+    await h.final("practice");
+    assert.deepEqual(h.calls.injected, ["practice"]);
+    assert.equal(h.calls.previews.length, 0);
+  }
+});
+
+test("dictation over Settings without a focused field opens the preview instead of vanishing", async () => {
+  for (const outputMode of ["PreviewStream", "DirectInject"]) {
+    const h = await routerHarness({ outputMode }, {
+      recording: { focusSessionId: 42, selectedText: "", inOwnSettings: true },
+    });
+    await h.final("keep me");
+    assert.deepEqual(h.calls.injected, []);
+    assert.equal(h.calls.previews[0].text, "keep me");
+  }
+});
+
+for (const mode of ["A", "B2", "C"]) {
+  test(`a transcript recorded in incognito stays incognito in mode ${mode}`, async () => {
+    const h = await routerHarness({ incognito: false, sttOutputStrategy: "llmRefine" }, {
+      mode, recording: { focusSessionId: 42, selectedText: mode === "B2" ? "secret" : "", incognito: true },
+    });
+    await h.final("secret");
+    assert.deepEqual(h.calls.llm, []);
+    assert.deepEqual(h.calls.history, []);
   });
 }
 
