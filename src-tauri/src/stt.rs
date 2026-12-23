@@ -26,6 +26,8 @@ mod api_keys;
 mod models;
 mod sherpa;
 
+pub(crate) use sherpa::split_segments;
+
 /// Which STT backend to use.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -537,7 +539,7 @@ pub fn is_recording() -> bool {
 
 /// Validate that a user-supplied model path is safe to load.
 /// Must be absolute, point to an existing file or directory, and resolve cleanly (no `..` tricks).
-fn validate_model_path(model_path: &str) -> Result<PathBuf, String> {
+pub(crate) fn validate_model_path(model_path: &str) -> Result<PathBuf, String> {
     if model_path.is_empty() {
         return Err("未設定本地模型路徑。請在設定中填入模型檔路徑。".into());
     }
@@ -557,6 +559,11 @@ fn validate_model_path(model_path: &str) -> Result<PathBuf, String> {
     }
 
     Ok(canonical)
+}
+
+/// Transcribes audio that does not come from a live recording.
+pub(crate) async fn transcribe(config: &SttConfig, audio: Audio) -> Result<String, String> {
+    transcribe_by_engine(config, audio, None).await
 }
 
 /// Central routing for all STT engines.
@@ -690,7 +697,7 @@ async fn transcribe_local(config: &SttConfig, samples: Audio) -> Result<String, 
 
 /// Drops transcripts that are nothing but a short bracketed credit or sign-off, which speech
 /// models hallucinate on near-silent audio. Any other text is what the user said and is kept.
-fn sanitize_transcript_text(text: &str) -> String {
+pub(crate) fn sanitize_transcript_text(text: &str) -> String {
     let trimmed = text.trim();
     let inner =
         trimmed.trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')') || c.is_whitespace());
@@ -794,7 +801,7 @@ fn parse_openai_transcription_response(body: &str) -> Result<String, String> {
 const ERROR_DETAIL_MAX_CHARS: usize = 200;
 
 /// The message stays on screen, so keep only the API's explanation and not the whole body.
-fn openai_error_message(status: reqwest::StatusCode, body: &str) -> String {
+pub(crate) fn openai_error_message(status: reqwest::StatusCode, body: &str) -> String {
     let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
     let detail: String = parsed
         .as_ref()

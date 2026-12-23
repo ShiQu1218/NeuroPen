@@ -1,6 +1,7 @@
 mod audio_capture;
 mod clipboard;
 mod commands;
+mod file_transcription;
 mod history;
 mod hotkey;
 mod injection;
@@ -268,6 +269,29 @@ fn stop_recording(
 fn retry_transcription(app: tauri::AppHandle) -> Result<(), String> {
     let config = runtime_stt_config().ok_or("尚未設定語音辨識引擎")?;
     stt::retry_transcription(app, config)
+}
+
+#[tauri::command]
+async fn start_file_transcription(
+    app: tauri::AppHandle,
+    allow_cloud: bool,
+) -> Result<(), file_transcription::JobError> {
+    file_transcription::start(app, runtime_stt_config(), allow_cloud).await
+}
+
+#[tauri::command]
+fn cancel_file_transcription() {
+    file_transcription::cancel();
+}
+
+#[tauri::command]
+fn get_file_transcription() -> file_transcription::Snapshot {
+    file_transcription::snapshot()
+}
+
+#[tauri::command]
+async fn save_file_transcript(format: String) -> Result<bool, file_transcription::JobError> {
+    file_transcription::save(&format).await
 }
 
 #[tauri::command]
@@ -577,6 +601,10 @@ pub fn run() {
             stop_recording,
             retry_transcription,
             discard_failed_recording,
+            start_file_transcription,
+            cancel_file_transcription,
+            get_file_transcription,
+            save_file_transcript,
             set_runtime_stt_config,
             set_api_key,
             has_api_key,

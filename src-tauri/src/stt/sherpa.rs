@@ -313,7 +313,7 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
 
 /// Splits audio into segments no longer than the maximum, cutting at the quietest
 /// 100 ms frame between the minimum and maximum segment length to avoid splitting words.
-pub(super) fn split_segments(
+pub(crate) fn split_segments(
     samples: &[f32],
     (min_seconds, max_seconds): (usize, usize),
 ) -> Vec<&[f32]> {

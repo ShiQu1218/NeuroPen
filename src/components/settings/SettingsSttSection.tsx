@@ -15,6 +15,7 @@ import {
   type LocalSttModel,
   type ModelDownloadProgressEvent,
 } from "./settingsShared";
+import SettingsFileTranscription from "./SettingsFileTranscription";
 
 interface SettingsSttSectionProps {
   draftWakeWord: string;
@@ -500,6 +501,8 @@ export default function SettingsSttSection({
           <p className="text-xs text-red-600">{localModelStatus.message}</p>
         )}
       </div>
+
+      <SettingsFileTranscription t={t} />
     </div>
   );
 }

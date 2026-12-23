@@ -12,7 +12,21 @@ fn main() {
     println!("cargo:rerun-if-changed=tauri.conf.json");
     println!("cargo:rerun-if-changed=sherpa-runtime");
     stage_sherpa_runtime_dlls();
+    delay_load_media_foundation();
     tauri_build::build()
+}
+
+/// Windows N without the Media Feature Pack lacks these DLLs. A hard import would stop the app
+/// from starting; delayed, only file transcription is unavailable (it checks before calling).
+fn delay_load_media_foundation() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
+    {
+        return;
+    }
+    for arg in ["/DELAYLOAD:mfplat.dll", "/DELAYLOAD:mfreadwrite.dll", "delayimp.lib"] {
+        println!("cargo:rustc-link-arg={arg}");
+    }
 }
 
 /// sherpa-onnx-sys copies its DLLs into the Cargo profile directory, whose location depends on
