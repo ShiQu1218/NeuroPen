@@ -15,6 +15,13 @@ This project uses a simple changelog format inspired by Keep a Changelog.
 
 - README and `README.zh-TW.md` now surface contribution flow, roadmap, changelog, and maintainer expectations
 
+## [0.4.1] - 2026-12-26
+
+### Fixed
+
+- The Quick Action icon now appears more reliably when selecting text in Obsidian and on web pages. NeuroPen checks the original selection location and retries when the editor reports the text before its position is available
+- Switching windows or starting another input cancels a pending selection check so the icon and copy shortcut do not target the wrong window
+
 ## [0.4.0] - 2026-12-23
 
 ### Added
