@@ -1,11 +1,6 @@
-//! Text selection detection via UI Automation API.
-//!
-//! Phase 1 implementation:
-//! - Poll the focused UI element for selected text
-//! - Silently degrade (no error) when UI Automation is unavailable
-//!   (games, some Electron apps, custom-drawn UIs)
-//!
-//! Uses IUIAutomation via the `windows` crate.
+//! Windows UI Automation selection lookup for hotkeys and mouse gestures.
+
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReleaseGesture {
@@ -65,15 +60,36 @@ impl SelectionRect {
 struct SelectionDetails {
     text: String,
     rects: Vec<SelectionRect>,
-    anchor_x: i32,
-    anchor_y: i32,
 }
 
 #[derive(Debug, Clone)]
 enum DetailedSelectionResult {
     Selected(SelectionDetails),
+    /// Text was reported, but no visible range matched this gesture.
+    Stale,
     None,
     Unavailable,
+}
+
+impl DetailedSelectionResult {
+    /// A text node, its editor and its document can return different ranges.
+    /// Only stop walking when the range is usable for this request.
+    fn consider(&mut self, result: Self, gesture: Option<&ReleaseCandidate>) -> bool {
+        match result {
+            Self::Selected(details) => {
+                if gesture.is_none_or(|g| {
+                    selection_rects_match_gesture(&details.rects, g.drag_start, g.release_pos)
+                }) {
+                    *self = Self::Selected(details);
+                    return true;
+                }
+                *self = Self::Stale;
+            }
+            Self::None if matches!(self, Self::Unavailable) => *self = Self::None,
+            _ => {}
+        }
+        false
+    }
 }
 
 const DRAG_DISTANCE_THRESHOLD_PX: i32 = 8;
@@ -87,7 +103,9 @@ const UIA_DESCENDANT_SEARCH_MAX_NODES: usize = 60;
 const UIA_DESCENDANT_SEARCH_MAX_DEPTH: usize = 6;
 const UIA_DESCENDANT_SEARCH_BUDGET_MS: u64 = 15;
 const SELECTION_CANDIDATE_DELAY_MS: u64 = 90;
-const CLIPBOARD_PROBE_DELAY_MS: u64 = 150;
+// Chromium can publish the accessibility tree and text layout in separate updates.
+// Spend the existing 150 ms before a possible copy probe on two more reads.
+const UIA_RETRY_DELAYS_MS: [u64; 2] = [50, 100];
 const CLIPBOARD_PROBE_POLL_MAX_MS: u64 = 200;
 const PROBE_CANCEL_DISTANCE_PX: i32 = 20;
 
@@ -112,7 +130,7 @@ fn classify_release_gesture(
     just_released: bool,
     drag_start: Option<(i32, i32)>,
     cursor_pos: (i32, i32),
-    last_release_at: Option<&std::time::Instant>,
+    last_release_at: Option<&Instant>,
     last_release_pos: Option<(i32, i32)>,
 ) -> Option<ReleaseGesture> {
     if !just_released {
@@ -134,7 +152,7 @@ fn classify_release_gesture(
 
     let is_double_click_release = match (last_release_at, last_release_pos) {
         (Some(prev_at), Some((px, py))) => {
-            prev_at.elapsed() <= std::time::Duration::from_millis(DOUBLE_CLICK_WINDOW_MS)
+            prev_at.elapsed() <= Duration::from_millis(DOUBLE_CLICK_WINDOW_MS)
                 && (cx - px).abs() <= DOUBLE_CLICK_POSITION_TOLERANCE_PX
                 && (cy - py).abs() <= DOUBLE_CLICK_POSITION_TOLERANCE_PX
         }
@@ -167,21 +185,12 @@ fn gesture_allows_clipboard_probe(gesture: ReleaseGesture) -> bool {
     }
 }
 
-fn visible_rects(rects: &[SelectionRect]) -> Vec<SelectionRect> {
-    rects
-        .iter()
-        .copied()
-        .filter(|rect| rect.is_visible())
-        .collect()
-}
-
 fn selection_anchor_from_rects(
     rects: &[SelectionRect],
     fallback_x: i32,
     fallback_y: i32,
 ) -> (i32, i32) {
-    let visible = visible_rects(rects);
-    if let Some(rect) = visible.last() {
+    if let Some(rect) = rects.iter().rfind(|rect| rect.is_visible()) {
         (rect.right().round() as i32, rect.bottom().round() as i32)
     } else {
         (fallback_x, fallback_y)
@@ -193,21 +202,10 @@ fn selection_rects_match_gesture(
     drag_start: Option<(i32, i32)>,
     release_pos: (i32, i32),
 ) -> bool {
-    let visible = visible_rects(rects);
-    if visible.is_empty() {
-        return false;
-    }
-
-    let release_near = visible.iter().any(|rect| {
-        rect.distance_to_point(release_pos.0, release_pos.1) <= SELECTION_GESTURE_PROXIMITY_PX
-    });
-    let start_near = drag_start.map_or(false, |(x, y)| {
-        visible
-            .iter()
-            .any(|rect| rect.distance_to_point(x, y) <= SELECTION_GESTURE_PROXIMITY_PX)
-    });
-
-    release_near || start_near
+    rects.iter().any(|rect| {
+        let near = |(x, y)| rect.distance_to_point(x, y) <= SELECTION_GESTURE_PROXIMITY_PX;
+        rect.is_visible() && (near(release_pos) || drag_start.is_some_and(near))
+    })
 }
 
 /// Result of a selection poll attempt.
@@ -226,17 +224,16 @@ pub enum SelectionResult {
 /// Never panics; always returns a `SelectionResult`.
 #[cfg(target_os = "windows")]
 pub fn get_selected_text() -> SelectionResult {
-    match get_selected_text_details() {
+    match get_selected_text_details(None) {
         DetailedSelectionResult::Selected(details) => SelectionResult::Selected(details.text),
-        DetailedSelectionResult::None => SelectionResult::None,
+        DetailedSelectionResult::None | DetailedSelectionResult::Stale => SelectionResult::None,
         DetailedSelectionResult::Unavailable => SelectionResult::Unavailable,
     }
 }
 
 #[cfg(target_os = "windows")]
-fn get_selected_text_details() -> DetailedSelectionResult {
+fn get_selected_text_details(gesture: Option<&ReleaseCandidate>) -> DetailedSelectionResult {
     use std::ffi::c_void;
-    use windows::core::Interface;
     use windows::Win32::Foundation::POINT;
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::System::Ole::{
@@ -326,231 +323,98 @@ fn get_selected_text_details() -> DetailedSelectionResult {
         }
 
         match combine_selection_fragments(fragments.iter().map(String::as_str)) {
-            Some(text) => {
-                let (anchor_x, anchor_y) = selection_anchor_from_rects(&rects, 0, 0);
-                DetailedSelectionResult::Selected(SelectionDetails {
-                    text,
-                    rects,
-                    anchor_x,
-                    anchor_y,
-                })
-            }
+            Some(text) => DetailedSelectionResult::Selected(SelectionDetails { text, rects }),
             None => DetailedSelectionResult::None,
         }
     }
 
-    unsafe fn selection_from_pattern(pattern: &windows::core::IUnknown) -> DetailedSelectionResult {
-        if let Ok(text_pattern) = pattern.cast::<IUIAutomationTextPattern>() {
-            return match text_pattern.GetSelection() {
-                Ok(selection) => selection_from_text_range_array(&selection),
-                Err(_) => DetailedSelectionResult::None,
-            };
-        }
-
-        if let Ok(text_pattern2) = pattern.cast::<IUIAutomationTextPattern2>() {
-            let base_pattern: IUIAutomationTextPattern = match text_pattern2.cast() {
-                Ok(pattern) => pattern,
-                Err(_) => return DetailedSelectionResult::Unavailable,
-            };
-            return match base_pattern.GetSelection() {
-                Ok(selection) => selection_from_text_range_array(&selection),
-                Err(_) => DetailedSelectionResult::None,
-            };
-        }
-
-        DetailedSelectionResult::Unavailable
-    }
-
     unsafe fn selection_from_element(element: &IUIAutomationElement) -> DetailedSelectionResult {
-        for pattern_id in [UIA_TextPatternId, UIA_TextPattern2Id] {
-            let pattern = match element.GetCurrentPattern(pattern_id) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            let result = selection_from_pattern(&pattern);
-            if !matches!(result, DetailedSelectionResult::Unavailable) {
-                return result;
+        for id in [UIA_TextPatternId, UIA_TextPattern2Id] {
+            if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(id) {
+                if let Ok(selection) = pattern.GetSelection() {
+                    return selection_from_text_range_array(&selection);
+                }
             }
         }
-
         DetailedSelectionResult::Unavailable
-    }
-
-    unsafe fn selection_from_element_chain(
-        automation: &IUIAutomation,
-        start: &IUIAutomationElement,
-    ) -> DetailedSelectionResult {
-        let walker = match automation.RawViewWalker() {
-            Ok(w) => w,
-            Err(_) => return DetailedSelectionResult::Unavailable,
-        };
-
-        let mut current = Some(start.clone());
-        let mut depth = 0usize;
-        let mut saw_text_container = false;
-
-        while let Some(element) = current {
-            match selection_from_element(&element) {
-                DetailedSelectionResult::Selected(details) => {
-                    return DetailedSelectionResult::Selected(details)
-                }
-                DetailedSelectionResult::None => saw_text_container = true,
-                DetailedSelectionResult::Unavailable => {}
-            }
-
-            depth += 1;
-            if depth >= UIA_SELECTION_SEARCH_DEPTH {
-                break;
-            }
-
-            current = match walker.GetParentElement(&element) {
-                Ok(parent) => Some(parent),
-                Err(_) => None,
-            };
-        }
-
-        if saw_text_container {
-            DetailedSelectionResult::None
-        } else {
-            DetailedSelectionResult::Unavailable
-        }
-    }
-
-    /// BFS over automation descendants to find a TextPattern-bearing element.
-    /// Hard caps: max_nodes visited, max depth UIA_DESCENDANT_SEARCH_MAX_DEPTH,
-    /// max wall time UIA_DESCENDANT_SEARCH_BUDGET_MS.
-    unsafe fn selection_from_descendants(
-        automation: &IUIAutomation,
-        root: &IUIAutomationElement,
-        max_nodes: usize,
-    ) -> DetailedSelectionResult {
-        let walker = match automation.RawViewWalker() {
-            Ok(w) => w,
-            Err(_) => return DetailedSelectionResult::Unavailable,
-        };
-
-        let budget = std::time::Duration::from_millis(UIA_DESCENDANT_SEARCH_BUDGET_MS);
-        let start = std::time::Instant::now();
-
-        // BFS queue: (element, depth)
-        let mut queue: std::collections::VecDeque<(IUIAutomationElement, usize)> =
-            std::collections::VecDeque::new();
-
-        // Seed queue with root's children at depth 1
-        if let Ok(first_child) = walker.GetFirstChildElement(root) {
-            queue.push_back((first_child, 1));
-        } else {
-            return DetailedSelectionResult::Unavailable;
-        }
-
-        let mut nodes_visited = 0usize;
-        let mut saw_text_container = false;
-
-        while let Some((element, depth)) = queue.pop_front() {
-            if nodes_visited >= max_nodes || start.elapsed() >= budget {
-                break;
-            }
-            nodes_visited += 1;
-
-            match selection_from_element(&element) {
-                DetailedSelectionResult::Selected(details) => {
-                    return DetailedSelectionResult::Selected(details)
-                }
-                DetailedSelectionResult::None => saw_text_container = true,
-                DetailedSelectionResult::Unavailable => {}
-            }
-
-            // Enqueue all children at next depth
-            if depth < UIA_DESCENDANT_SEARCH_MAX_DEPTH {
-                if let Ok(first_child) = walker.GetFirstChildElement(&element) {
-                    let mut child = first_child;
-                    loop {
-                        queue.push_back((child.clone(), depth + 1));
-                        match walker.GetNextSiblingElement(&child) {
-                            Ok(next) => child = next,
-                            Err(_) => break,
-                        }
-                        if nodes_visited + queue.len() >= max_nodes {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if saw_text_container {
-            DetailedSelectionResult::None
-        } else {
-            DetailedSelectionResult::Unavailable
-        }
     }
 
     unsafe {
-        // Create the UI Automation COM object
-        let automation: Result<IUIAutomation, windows::core::Error> =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER);
-        let automation: IUIAutomation = match automation {
-            Ok(a) => a,
-            Err(_) => return DetailedSelectionResult::Unavailable,
+        let Ok(automation) =
+            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        else {
+            return DetailedSelectionResult::Unavailable;
+        };
+        let Ok(walker) = automation.RawViewWalker() else {
+            return DetailedSelectionResult::Unavailable;
         };
 
-        let mut saw_text_container = false;
-
-        // Keep elements in scope so both ancestor and descendant walks can use them.
-        let focused = automation.GetFocusedElement().ok();
-        if let Some(ref f) = focused {
-            match selection_from_element_chain(&automation, f) {
-                DetailedSelectionResult::Selected(details) => {
-                    return DetailedSelectionResult::Selected(details)
-                }
-                DetailedSelectionResult::None => saw_text_container = true,
-                DetailedSelectionResult::Unavailable => {}
+        // None denotes keyboard focus. A mouse gesture belongs to the recorded
+        // endpoints, even if the pointer has moved by the time UIA responds.
+        let mut origins = vec![None];
+        if let Some(g) = gesture {
+            origins.insert(0, Some(g.release_pos));
+            if let Some(start) = g.drag_start.filter(|&pos| pos != g.release_pos) {
+                origins.push(Some(start));
             }
-        }
-
-        let (cursor_x, cursor_y) = get_cursor_pos();
-        let hovered = automation
-            .ElementFromPoint(POINT {
-                x: cursor_x,
-                y: cursor_y,
-            })
-            .ok();
-        if let Some(ref h) = hovered {
-            match selection_from_element_chain(&automation, h) {
-                DetailedSelectionResult::Selected(details) => {
-                    return DetailedSelectionResult::Selected(details)
-                }
-                DetailedSelectionResult::None => saw_text_container = true,
-                DetailedSelectionResult::Unavailable => {}
-            }
-        }
-
-        // Phase 1: descendant walk for Chromium/Electron-based IDE editors.
-        // Chromium editors expose TextPattern on *descendant* elements, not ancestors.
-        if let Some(ref f) = focused {
-            match selection_from_descendants(&automation, f, UIA_DESCENDANT_SEARCH_MAX_NODES) {
-                DetailedSelectionResult::Selected(details) => {
-                    return DetailedSelectionResult::Selected(details)
-                }
-                DetailedSelectionResult::None => saw_text_container = true,
-                DetailedSelectionResult::Unavailable => {}
-            }
-        }
-        if let Some(ref h) = hovered {
-            match selection_from_descendants(&automation, h, UIA_DESCENDANT_SEARCH_MAX_NODES) {
-                DetailedSelectionResult::Selected(details) => {
-                    return DetailedSelectionResult::Selected(details)
-                }
-                DetailedSelectionResult::None => saw_text_container = true,
-                DetailedSelectionResult::Unavailable => {}
-            }
-        }
-
-        if saw_text_container {
-            DetailedSelectionResult::None
         } else {
-            DetailedSelectionResult::Unavailable
+            origins.push(Some(get_cursor_pos()));
         }
+
+        let mut result = DetailedSelectionResult::Unavailable;
+        let mut roots = Vec::new();
+        for origin in origins {
+            let root = match origin {
+                Some(pos) if gesture.is_some_and(|g| !g.owns_point(pos)) => continue,
+                Some((x, y)) => automation.ElementFromPoint(POINT { x, y }),
+                None => automation.GetFocusedElement(),
+            };
+            let Ok(root) = root else { continue };
+            let mut current = root.clone();
+            for _ in 0..UIA_SELECTION_SEARCH_DEPTH {
+                if result.consider(selection_from_element(&current), gesture) {
+                    return result;
+                }
+                let Ok(parent) = walker.GetParentElement(&current) else {
+                    break;
+                };
+                current = parent;
+            }
+            roots.push(root);
+        }
+
+        // Some editors put TextPattern below the focused container. Share a
+        // single budget across roots and include siblings of the first child.
+        let deadline = Instant::now() + Duration::from_millis(UIA_DESCENDANT_SEARCH_BUDGET_MS);
+        let mut queue: std::collections::VecDeque<_> = roots
+            .iter()
+            .filter_map(|root| {
+                walker
+                    .GetFirstChildElement(root)
+                    .ok()
+                    .map(|child| (child, 1))
+            })
+            .collect();
+        for _ in 0..UIA_DESCENDANT_SEARCH_MAX_NODES {
+            let Some((element, depth)) = queue.pop_front() else {
+                break;
+            };
+            if Instant::now() >= deadline {
+                break;
+            }
+            if result.consider(selection_from_element(&element), gesture) {
+                return result;
+            }
+            if let Ok(next) = walker.GetNextSiblingElement(&element) {
+                queue.push_back((next, depth));
+            }
+            if depth < UIA_DESCENDANT_SEARCH_MAX_DEPTH {
+                if let Ok(child) = walker.GetFirstChildElement(&element) {
+                    queue.push_back((child, depth + 1));
+                }
+            }
+        }
+        result
     }
 }
 
@@ -684,6 +548,8 @@ struct MouseHookEvent {
     kind: MouseHookEventKind,
     x: i32,
     y: i32,
+    foreground: isize,
+    input_generation: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -691,14 +557,47 @@ struct ReleaseCandidate {
     gesture: ReleaseGesture,
     drag_start: Option<(i32, i32)>,
     release_pos: (i32, i32),
-    created_at: std::time::Instant,
+    foreground: isize,
+    input_generation: u64,
+    ready_at: Instant,
+    retries: usize,
+    probe_allowed: bool,
+}
+
+impl ReleaseCandidate {
+    #[cfg(target_os = "windows")]
+    fn owns_point(&self, (x, y): (i32, i32)) -> bool {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+        unsafe {
+            GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT).0 as isize == self.foreground
+        }
+    }
+
+    fn is_current(&self) -> bool {
+        self.input_generation == user_input_generation()
+            && crate::window_focus::is_foreground_hwnd(self.foreground)
+    }
+
+    fn retry_after_miss(&mut self, stale: bool) -> bool {
+        // A later empty response must never turn rejected geometry into a copy.
+        if stale {
+            self.probe_allowed = false;
+        }
+        let Some(&delay) = UIA_RETRY_DELAYS_MS.get(self.retries) else {
+            return false;
+        };
+        self.retries += 1;
+        self.ready_at = Instant::now() + Duration::from_millis(delay);
+        true
+    }
 }
 
 #[derive(Debug)]
 struct MouseGestureState {
     left_down: bool,
     drag_start: Option<(i32, i32)>,
-    last_release_at: Option<std::time::Instant>,
+    last_release_at: Option<Instant>,
     last_release_pos: Option<(i32, i32)>,
     cursor_pos: (i32, i32),
 }
@@ -742,14 +641,19 @@ impl MouseGestureState {
                     self.last_release_at.as_ref(),
                     self.last_release_pos,
                 )?;
+                let now = Instant::now();
                 let candidate = ReleaseCandidate {
                     gesture,
                     drag_start: self.drag_start,
                     release_pos,
-                    created_at: std::time::Instant::now(),
+                    foreground: event.foreground,
+                    input_generation: event.input_generation,
+                    ready_at: now + Duration::from_millis(SELECTION_CANDIDATE_DELAY_MS),
+                    retries: 0,
+                    probe_allowed: gesture_allows_clipboard_probe(gesture),
                 };
                 self.drag_start = None;
-                self.last_release_at = Some(candidate.created_at);
+                self.last_release_at = Some(now);
                 self.last_release_pos = Some(release_pos);
                 Some(candidate)
             }
@@ -806,8 +710,8 @@ unsafe extern "system" fn low_level_mouse_proc(
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-        WM_RBUTTONDOWN,
+        CallNextHookEx, GetForegroundWindow, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_RBUTTONDOWN,
     };
 
     if code >= 0 {
@@ -828,6 +732,8 @@ unsafe extern "system" fn low_level_mouse_proc(
                         kind,
                         x: hook.pt.x,
                         y: hook.pt.y,
+                        foreground: GetForegroundWindow().0 as isize,
+                        input_generation: user_input_generation(),
                     });
                 }
             }
@@ -878,24 +784,17 @@ fn start_input_hook_thread(sender: std::sync::mpsc::Sender<MouseHookEvent>) {
     });
 }
 
-/// Returns true if the current foreground window is a Chromium/Electron-based window
-/// (class name `Chrome_WidgetWin_1`), which includes VS Code, Cursor, Windsurf, etc.
+/// Keep copy probes limited to Chromium/Electron windows.
 #[cfg(target_os = "windows")]
-fn is_chromium_editor_window() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return false;
-        }
-        let mut buf = [0u16; 256];
-        let len = GetClassNameW(hwnd, &mut buf);
-        if len == 0 {
-            return false;
-        }
-        let class_name = String::from_utf16_lossy(&buf[..len as usize]);
-        class_name == "Chrome_WidgetWin_1"
-    }
+fn is_chromium_editor_window(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(HWND(hwnd as *mut _), &mut buf) };
+    buf[..len as usize]
+        .iter()
+        .copied()
+        .eq("Chrome_WidgetWin_1".encode_utf16())
 }
 
 /// Returns true while the key is physically or virtually held down.
@@ -917,110 +816,85 @@ pub fn is_any_modifier_held() -> bool {
     [0x10, 0x11, 0x12, 0x5B, 0x5C].into_iter().any(is_key_held)
 }
 
-/// Returns true if Ctrl+C is currently held (used to cancel a pending clipboard probe).
 #[cfg(target_os = "windows")]
-fn is_ctrl_c_pressed() -> bool {
-    is_key_held(0x11) && is_key_held(0x43)
+fn near_release((x, y): (i32, i32)) -> bool {
+    let (cx, cy) = get_cursor_pos();
+    (cx - x).abs() <= PROBE_CANCEL_DISTANCE_PX && (cy - y).abs() <= PROBE_CANCEL_DISTANCE_PX
 }
 
 /// Reads the selection of editors whose UIA tree is inaccessible by sending a copy
 /// shortcut. Never creates undo history.
 #[cfg(target_os = "windows")]
-fn clipboard_probe_selection() -> Option<String> {
+fn clipboard_probe_selection(candidate: &ReleaseCandidate) -> Option<String> {
     crate::clipboard::probe_copied_text(
-        || crate::injection::send_copy_shortcut().is_ok(),
-        std::time::Duration::from_millis(CLIPBOARD_PROBE_POLL_MAX_MS),
+        || {
+            // The clipboard lock and snapshot can take time.
+            candidate.is_current()
+                && candidate.owns_point(candidate.release_pos)
+                && near_release(candidate.release_pos)
+                && !is_any_modifier_held()
+                && crate::injection::send_copy_shortcut().is_ok()
+        },
+        Duration::from_millis(CLIPBOARD_PROBE_POLL_MAX_MS),
     )
 }
 
-/// Start a background thread that polls for text selection changes.
-/// Emits `neuropen://selection-changed` with
-/// `{ has_selection, text, cursor_x, cursor_y, anchor_x, anchor_y }`.
+#[cfg(target_os = "windows")]
+#[derive(PartialEq)]
+struct QuickActionSelection {
+    text: String,
+    anchor: (i32, i32),
+}
+
 #[cfg(target_os = "windows")]
 fn emit_selection_changed(
     app: &tauri::AppHandle,
-    has_selection: bool,
-    text: Option<&str>,
+    selection: Option<&QuickActionSelection>,
     cursor_pos: (i32, i32),
-    anchor_pos: Option<(i32, i32)>,
-    release_gesture: Option<ReleaseGesture>,
-    suppressed_by_plain_click: bool,
-    hide_immediately: bool,
-    selection_source: Option<&str>,
+    gesture: Option<ReleaseGesture>,
+    source: Option<&str>,
 ) {
     use tauri::Emitter;
 
-    let gesture_name = release_gesture_name(release_gesture);
-    let payload = if has_selection {
-        let (anchor_x, anchor_y) = anchor_pos.unwrap_or(cursor_pos);
-        serde_json::json!({
-            "has_selection": true,
-            "text": text.unwrap_or_default(),
-            "cursor_x": cursor_pos.0,
-            "cursor_y": cursor_pos.1,
-            "anchor_x": anchor_x,
-            "anchor_y": anchor_y,
-            "release_gesture": gesture_name,
-            "suppressed_by_plain_click": false,
-            "hide_immediately": false,
-            "selection_source": selection_source
-        })
-    } else {
-        serde_json::json!({
-            "has_selection": false,
-            "text": null,
-            "cursor_x": cursor_pos.0,
-            "cursor_y": cursor_pos.1,
-            "anchor_x": null,
-            "anchor_y": null,
-            "release_gesture": gesture_name,
-            "suppressed_by_plain_click": suppressed_by_plain_click,
-            "hide_immediately": hide_immediately,
-            "selection_source": selection_source
-        })
-    };
-
+    let payload = serde_json::json!({
+        "has_selection": selection.is_some(),
+        "text": selection.map(|s| &s.text),
+        "cursor_x": cursor_pos.0,
+        "cursor_y": cursor_pos.1,
+        "anchor_x": selection.map(|s| s.anchor.0),
+        "anchor_y": selection.map(|s| s.anchor.1),
+        "release_gesture": release_gesture_name(gesture),
+        "suppressed_by_plain_click": gesture == Some(ReleaseGesture::PlainClick),
+        "hide_immediately": selection.is_none(),
+        "selection_source": source
+    });
     let _ = app.emit("neuropen://selection-changed", payload);
 }
 
 #[cfg(target_os = "windows")]
 pub fn start_selection_watcher(app: tauri::AppHandle) {
     std::thread::spawn(move || {
-        init_com();
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
         let (mouse_tx, mouse_rx) = std::sync::mpsc::channel::<MouseHookEvent>();
         start_input_hook_thread(mouse_tx);
 
         let mut mouse_state = MouseGestureState::new(get_cursor_pos());
         let mut pending_candidate: Option<ReleaseCandidate> = None;
-        let mut pending_probe: Option<(std::time::Instant, ReleaseCandidate)> = None;
-        let mut last_emitted_selection = false;
-        let mut last_emitted_text = String::new();
-        let mut last_emitted_anchor: Option<(i32, i32)> = None;
+        let mut last_emitted = None;
 
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(POLL_INTERVAL_MS));
+            std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
 
             // Never queue high-rate mouse movement. Sample only for probe cancellation.
             if should_suspend_passive_selection() {
                 for _ in mouse_rx.try_iter() {}
                 mouse_state = MouseGestureState::new(get_cursor_pos());
                 pending_candidate = None;
-                pending_probe = None;
-                if last_emitted_selection {
-                    last_emitted_selection = false;
-                    last_emitted_text.clear();
-                    last_emitted_anchor = None;
-                    emit_selection_changed(
-                        &app,
-                        false,
-                        None,
-                        mouse_state.cursor_pos,
-                        None,
-                        None,
-                        false,
-                        true,
-                        None,
-                    );
+                if last_emitted.take().is_some() {
+                    emit_selection_changed(&app, None, mouse_state.cursor_pos, None, None);
                 }
                 continue;
             }
@@ -1028,172 +902,80 @@ pub fn start_selection_watcher(app: tauri::AppHandle) {
             for event in mouse_rx.try_iter() {
                 if matches!(event.kind, MouseHookEventKind::LeftDown) {
                     pending_candidate = None;
-                    pending_probe = None;
                 }
 
                 if let Some(candidate) = mouse_state.handle_event(event) {
                     pending_candidate = Some(candidate);
-                    pending_probe = None;
                 }
             }
 
-            if let Some((scheduled_at, candidate)) = pending_probe {
-                let (cx, cy) = get_cursor_pos();
-                let release_pos = candidate.release_pos;
-                let cancel = is_ctrl_c_pressed()
-                    || (cx - release_pos.0).abs() > PROBE_CANCEL_DISTANCE_PX
-                    || (cy - release_pos.1).abs() > PROBE_CANCEL_DISTANCE_PX;
-                if cancel {
-                    pending_probe = None;
-                } else if scheduled_at.elapsed()
-                    >= std::time::Duration::from_millis(CLIPBOARD_PROBE_DELAY_MS)
-                {
-                    if !is_any_modifier_held() {
-                        pending_probe = None;
-                        if let Some(probe_text) = clipboard_probe_selection() {
-                            let anchor = Some(release_pos);
-                            let selection_changed = !last_emitted_selection
-                                || probe_text != last_emitted_text
-                                || anchor != last_emitted_anchor;
-                            if selection_changed {
-                                last_emitted_selection = true;
-                                last_emitted_text = probe_text.clone();
-                                last_emitted_anchor = anchor;
-                                emit_selection_changed(
-                                    &app,
-                                    true,
-                                    Some(&probe_text),
-                                    release_pos,
-                                    anchor,
-                                    Some(candidate.gesture),
-                                    false,
-                                    false,
-                                    Some("clipboard"),
-                                );
-                            }
+            let Some(mut candidate) = pending_candidate.take() else {
+                continue;
+            };
+            let release_pos = candidate.release_pos;
+            if candidate.probe_allowed
+                && (!near_release(release_pos)
+                    || (is_key_held(0x11) && (is_key_held(0x43) || is_key_held(0x2D))))
+            {
+                candidate.probe_allowed = false;
+            }
+            if Instant::now() < candidate.ready_at {
+                pending_candidate = Some(candidate);
+                continue;
+            }
+
+            let plain_click = candidate.gesture == ReleaseGesture::PlainClick;
+            let mut source = None;
+            let selection = if plain_click || !candidate.is_current() {
+                None
+            } else {
+                let result = get_selected_text_details(Some(&candidate));
+                match result {
+                    DetailedSelectionResult::Selected(details) => {
+                        let anchor = selection_anchor_from_rects(
+                            &details.rects,
+                            release_pos.0,
+                            release_pos.1,
+                        );
+                        source = Some("uia");
+                        Some(QuickActionSelection {
+                            text: details.text,
+                            anchor,
+                        })
+                    }
+                    miss => {
+                        let stale = matches!(miss, DetailedSelectionResult::Stale);
+                        if candidate.retry_after_miss(stale) {
+                            pending_candidate = Some(candidate);
+                            continue;
+                        }
+                        if candidate.probe_allowed
+                            && is_chromium_editor_window(candidate.foreground)
+                        {
+                            source = Some("clipboard");
+                            clipboard_probe_selection(&candidate).map(|text| QuickActionSelection {
+                                text,
+                                anchor: release_pos,
+                            })
                         } else {
-                            last_emitted_selection = false;
-                            last_emitted_text.clear();
-                            last_emitted_anchor = None;
-                            emit_selection_changed(
-                                &app,
-                                false,
-                                None,
-                                release_pos,
-                                None,
-                                Some(candidate.gesture),
-                                false,
-                                true,
-                                Some("clipboard"),
-                            );
+                            source = stale.then_some("uia-stale");
+                            None
                         }
                     }
                 }
-            }
-
-            let candidate_ready = pending_candidate.as_ref().is_some_and(|candidate| {
-                candidate.created_at.elapsed()
-                    >= std::time::Duration::from_millis(SELECTION_CANDIDATE_DELAY_MS)
-            });
-            if !candidate_ready {
-                continue;
-            }
-
-            let candidate = match pending_candidate.take() {
-                Some(candidate) => candidate,
-                None => continue,
             };
-            let release_pos = candidate.release_pos;
 
-            if matches!(candidate.gesture, ReleaseGesture::PlainClick) {
-                // No transition means no WebView wakeup or redundant window hide.
-                if !last_emitted_selection {
-                    continue;
-                }
-                last_emitted_selection = false;
-                last_emitted_text.clear();
-                last_emitted_anchor = None;
+            // Another click, keystroke or focus change can arrive during a UIA call.
+            let selection = selection.filter(|_| candidate.is_current());
+            if selection != last_emitted {
                 emit_selection_changed(
                     &app,
-                    false,
-                    None,
+                    selection.as_ref(),
                     release_pos,
-                    None,
                     Some(candidate.gesture),
-                    true,
-                    true,
-                    None,
+                    source,
                 );
-                continue;
-            }
-
-            match get_selected_text_details() {
-                DetailedSelectionResult::Selected(details)
-                    if selection_rects_match_gesture(
-                        &details.rects,
-                        candidate.drag_start,
-                        release_pos,
-                    ) =>
-                {
-                    let anchor = Some((details.anchor_x, details.anchor_y));
-                    let selection_changed = !last_emitted_selection
-                        || details.text != last_emitted_text
-                        || anchor != last_emitted_anchor;
-                    if selection_changed {
-                        last_emitted_selection = true;
-                        last_emitted_text = details.text.clone();
-                        last_emitted_anchor = anchor;
-                        emit_selection_changed(
-                            &app,
-                            true,
-                            Some(&details.text),
-                            release_pos,
-                            anchor,
-                            Some(candidate.gesture),
-                            false,
-                            false,
-                            Some("uia"),
-                        );
-                    }
-                }
-                DetailedSelectionResult::Selected(_) => {
-                    last_emitted_selection = false;
-                    last_emitted_text.clear();
-                    last_emitted_anchor = None;
-                    emit_selection_changed(
-                        &app,
-                        false,
-                        None,
-                        release_pos,
-                        None,
-                        Some(candidate.gesture),
-                        false,
-                        true,
-                        Some("uia-stale"),
-                    );
-                }
-                DetailedSelectionResult::None | DetailedSelectionResult::Unavailable => {
-                    if gesture_allows_clipboard_probe(candidate.gesture)
-                        && is_chromium_editor_window()
-                    {
-                        pending_probe = Some((std::time::Instant::now(), candidate));
-                    } else {
-                        last_emitted_selection = false;
-                        last_emitted_text.clear();
-                        last_emitted_anchor = None;
-                        emit_selection_changed(
-                            &app,
-                            false,
-                            None,
-                            release_pos,
-                            None,
-                            Some(candidate.gesture),
-                            false,
-                            true,
-                            None,
-                        );
-                    }
-                }
+                last_emitted = selection;
             }
         }
     });
@@ -1312,6 +1094,73 @@ mod tests {
         }));
         assert!(gesture_allows_clipboard_probe(ReleaseGesture::DoubleClick));
         assert!(!gesture_allows_clipboard_probe(ReleaseGesture::PlainClick));
+    }
+
+    fn drag_candidate() -> ReleaseCandidate {
+        ReleaseCandidate {
+            gesture: ReleaseGesture::DragSelect { distance_px: 120 },
+            drag_start: Some((100, 110)),
+            release_pos: (220, 110),
+            foreground: 1,
+            input_generation: 0,
+            ready_at: Instant::now(),
+            retries: 0,
+            probe_allowed: true,
+        }
+    }
+
+    fn selected(text: &str, rects: Vec<SelectionRect>) -> DetailedSelectionResult {
+        DetailedSelectionResult::Selected(SelectionDetails {
+            text: text.into(),
+            rects,
+        })
+    }
+
+    #[test]
+    fn search_continues_past_unlaid_out_text_and_unrelated_selections() {
+        let drag = drag_candidate();
+        let near = SelectionRect {
+            left: 100.0,
+            top: 100.0,
+            width: 120.0,
+            height: 20.0,
+        };
+        let far = SelectionRect { top: 900.0, ..near };
+        let mut result = DetailedSelectionResult::Unavailable;
+        assert!(!result.consider(selected("editor", vec![]), Some(&drag)));
+        assert!(!result.consider(selected("old", vec![far]), Some(&drag)));
+        assert!(!result.consider(DetailedSelectionResult::None, Some(&drag)));
+        assert!(matches!(result, DetailedSelectionResult::Stale));
+        assert!(result.consider(selected("document", vec![near]), Some(&drag)));
+        let DetailedSelectionResult::Selected(details) = result else {
+            panic!("expected the visible document range");
+        };
+        assert_eq!(details.text, "document");
+        assert_eq!(
+            selection_anchor_from_rects(&details.rects, 0, 0),
+            (220, 120)
+        );
+    }
+
+    #[test]
+    fn hotkey_still_accepts_text_without_pointer_geometry() {
+        let mut result = DetailedSelectionResult::Unavailable;
+        assert!(result.consider(selected("hotkey", vec![]), None));
+    }
+
+    #[test]
+    fn retries_are_bounded_and_never_copy_after_rejected_geometry() {
+        let mut drag = drag_candidate();
+        assert!(drag.retry_after_miss(false)); // Tree not ready yet.
+        assert!(drag.retry_after_miss(true)); // Text available, layout pending.
+        assert!(!drag.retry_after_miss(false));
+        assert!(!drag.probe_allowed);
+
+        let mut inaccessible = drag_candidate();
+        assert!(inaccessible.retry_after_miss(false));
+        assert!(inaccessible.retry_after_miss(false));
+        assert!(!inaccessible.retry_after_miss(false));
+        assert!(inaccessible.probe_allowed);
     }
 
     #[test]
